@@ -1,61 +1,19 @@
-Optimizalis 2.0 - Optimizador de espacio en disco
-==================================================
+OPTIMIZALIS 3.0
+===============
 
-CÓMO SE USA
-  Doble clic en Optimizalis.exe. Se abre directamente la aplicación.
-  Recomendado: "Elevar permisos" (abajo a la izquierda o en Ajustes) para poder
-  limpiar también Windows Update, el Temp de Windows y el registro del sistema.
+Doble clic en Optimizalis.exe y pulsa Analizar (F5).
 
-PANTALLAS
-  Inicio               Estado del disco, espacio recuperable, limpieza segura en
-                       un clic y estadísticas de todo lo liberado.
-  Resultados           Cada categoría en su tarjeta (temporales, cachés de
-                       navegadores, aplicaciones y desarrollo, Windows Update,
-                       volcados, miniaturas, Windows.old, papelera, proyectos,
-                       archivos grandes, comprimidos ya extraídos, duplicados,
-                       descargas y restos).
-                       Verde = seguro · Amarillo = revisar · Rojo = personal.
-  Comprimidos          ZIP, RAR, 7z y TAR ya descomprimidos. Solo aparecen si TODOS
-  ya extraídos         sus archivos están en una carpeta con el mismo nombre y
-                       tamaño (la del mismo nombre, otra a su lado, "extraer aquí"
-                       o la del mismo nombre en Escritorio, Documentos o Descargas).
-                       Se borra solo el comprimido; la carpeta se queda. Justo antes
-                       de borrar se vuelve a comprobar, y si también marcaste esa
-                       carpeta para borrar, el comprimido se conserva.
-  Detalle              Lista de elementos con filtro, orden por tamaño o nombre,
-                       selección con clic (Mayús+clic para rangos, Ctrl+A todo),
-                       botón para abrir la ubicación y doble clic para verla.
-  Restos de programas  Desinstalación segura. Si el programa sigue instalado,
-                       "Desinstalar y limpiar" abre su desinstalador oficial, espera
-                       a que termine (también sus procesos hijos) y busca todo lo que
-                       deje: por nombre, por su carpeta de instalación y por sus .exe.
-                       Mira en todas las unidades, accesos directos (aunque se llamen
-                       distinto), tareas programadas, registro (configuración,
-                       protocolos, App Paths, inicio automático, firewall, huellas de
-                       Windows) y servicios huérfanos. Lo que es suyo con seguridad
-                       aparece en verde y ya marcado. Las tareas se copian en .xml y
-                       las claves en .reg antes de borrar; las carpetas que quedan
-                       vacías también se quitan. "Verificar de nuevo" lo comprueba.
-  Protección           Qué está bloqueado y por qué.
-  Historial            Todo lo eliminado, con el total liberado.
-  Ajustes              Umbrales del análisis, color de acento, animaciones y permisos.
+- Analizar solo lee. No se borra nada hasta que tú lo digas.
+- "Liberar" quita solo lo que se rehace solo: temporales, copias y cachés.
+- Tus archivos van siempre a la Papelera. Se recuperan desde Historial.
+- En "Protegido" puedes preguntar por cualquier ruta y añadir carpetas que no se
+  toquen nunca.
 
-SEGURIDAD
-  - NUNCA se borran vídeos, audios ni fotos (mp4, mov, mkv, avi, mp3, wav, flac,
-    jpg, heic, raw, tiff, psd...): ni sueltos, ni dentro de carpetas, ni en la
-    papelera. Si una carpeta los contiene, se borra lo demás y ellos se quedan.
-  - Antes de borrar, el cuadro de confirmación muestra cada origen (categoría),
-    por qué se propone, y la lista completa de elementos con su ubicación y qué
-    es. Se puede desplazar para revisarlo todo y abrir la ubicación de cada uno.
-  - Lo esencial (Windows, arranque, perfiles, carpetas principales, claves de
-    Microsoft...) aparece con candado y no se puede seleccionar.
-  - Antes de borrar cada elemento se vuelve a comprobar la protección.
-  - Para borrar hay que escribir ELIMINAR. El borrado es PERMANENTE (no pasa por la
-    Papelera).
-  - Cada clave del registro se exporta antes a copias_registro\ (.reg): doble clic
-    en el .reg para restaurarla.
-  - Todo lo eliminado queda anotado en registro_eliminaciones.txt.
-  - Los archivos en uso se programan para borrarse al reiniciar (como administrador).
+Tus ajustes, tú historial y las copias del registro de Windows están en la
+carpeta "datos". Si la borras, el programa empieza de cero.
 
-RECOMPILAR
-  codigo_fuente\compilar.bat (requiere MinGW-w64: g++ y windres).
+Si vienes de la versión 2, tu historial y tus ajustes ya se han copiado a
+"datos". Los archivos antiguos se quedan donde estaban; no los borres si quieres
+conservar las copias del registro que hay en "copias_registro".
+
+Para compilarlo tú: doble clic en compilar.bat. Lo demás está en README.md.
