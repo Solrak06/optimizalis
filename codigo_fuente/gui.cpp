@@ -52,6 +52,8 @@ static std::vector<Category> g_cats, g_resCats;
 static Category g_search, g_resSearch;
 static DelResult g_resDel, g_delRes;
 static bool g_resTrunc = false;
+static SearchOut g_resOut, g_searchOut;
+static SearchReq g_lastReq;
 static bool g_scanned = false, g_searchDone = false, g_lastQuick = true, g_safeAfterScan = false;
 static wstring g_scanWhen, g_searchTerm;
 static ULONGLONG g_workStart = 0;
@@ -315,6 +317,10 @@ static void icon(Graphics& g, int ic, float cx, float cy, float s, ARGB col, flo
     case IC_INFO: circ(12, 12, 9.5f); L(12, 11, 12, 16.5f); dot(12, 7.6f, 1.2f); break;
     case IC_PLUS: L(12, 5, 12, 19); L(5, 12, 19, 12); break;
     case IC_MINUS: L(5, 12, 19, 12); break;
+    case IC_ARCHIVE:  // caja con cremallera
+        rrect(4, 2.5f, 16, 19, 2.5f);
+        L(10.5f, 2.5f, 12, 2.5f); L(12, 5, 13.5f, 5); L(10.5f, 7.5f, 12, 7.5f); L(12, 10, 13.5f, 10);
+        rrect(10.3f, 12.3f, 3.4f, 4.6f, 1); break;
     default: break;
     }
 }
@@ -569,20 +575,21 @@ static void startScan(bool quick) {
         PostMessageW(g_hwnd, WM_SCAN_DONE, 0, 0);
     });
 }
-static void runSearch(const wstring& term) {
+static void runSearch(SearchReq req) {
     if (g_busy) return;
     joinWorker();
     g_busy = true; g_busyKind = 1;
-    g_searchTerm = trim(term);
+    req.term = trim(req.term);
+    g_searchTerm = req.term;
+    g_lastReq = req;
     g_work.stop = false; g_work.count = 0;
     { std::lock_guard<std::mutex> l(g_work.m); g_work.steps.clear(); g_work.current.clear(); }
     g_workStart = GetTickCount64();
     navigate(PG_SCAN);
-    wstring t = g_searchTerm;
-    g_worker = std::thread([t] {
-        bool trunc = false;
-        Category c = searchProgram(t, trunc);
-        { std::lock_guard<std::mutex> l(g_resMx); g_resSearch = std::move(c); g_resTrunc = trunc; }
+    g_worker = std::thread([req] {
+        SearchOut o;
+        Category c = searchProgram(req, o);
+        { std::lock_guard<std::mutex> l(g_resMx); g_resSearch = std::move(c); g_resTrunc = o.truncated; g_resOut = o; }
         PostMessageW(g_hwnd, WM_SEARCH_DONE, 0, 0);
     });
 }
@@ -604,7 +611,10 @@ static void searchGo(bool skipInstalled) {
         g_installed = installedMatching(term);
         if (!g_installed.empty()) { g_modal = MD_INSTALLED; animSet(KEY_MODAL, 0); invalidate(); return; }
     }
-    runSearch(term);
+    SearchReq req; req.term = term;
+    // Si queda su entrada en "Programas y características" (aunque esté rota), su carpeta y ejecutables sirven de huella
+    req.hasProg = findProgramEntry(term, req.prog);
+    runSearch(req);
 }
 // Confirmación: lo que se va a borrar, agrupado por su origen (categoría) y con el motivo
 struct CGroup { wstring name, why; int icon = IC_NONE; uint32_t color = 0; int level = 0; std::vector<Item*> items; uint64_t size = 0, keptFiles = 0, keptBytes = 0; };
@@ -902,7 +912,7 @@ static void pageScan(Graphics& g, const RectF& c) {
     { std::lock_guard<std::mutex> l(g_work.m); steps = g_work.steps; cur = g_work.current; }
     uint64_t cnt = g_work.count;
     bool running = g_busy && g_busyKind != 2;
-    wstring title = g_busyKind == 1 ? L"Buscando restos de \"" + g_searchTerm + L"\"" : (g_lastQuick ? L"Análisis rápido" : L"Análisis completo");
+    wstring title = g_busyKind == 1 ? (g_lastReq.runUninstaller ? L"Desinstalando \"" + g_lastReq.prog.name + L"\" y buscando sus restos" : L"Buscando restos de \"" + g_searchTerm + L"\"") : (g_lastQuick ? L"Análisis rápido" : L"Análisis completo");
     header(g, c, title, running ? L"Puedes seguir usando el equipo. Cancela cuando quieras: lo encontrado se conserva."
                                 : L"Terminado.");
     RectF in = innerRect(c);
@@ -1172,7 +1182,7 @@ static void pageDetail(Graphics& g, const RectF& c) {
         if (h > 0.01f) fillRoundC(g, r, px(14), Color((BYTE)(12 * h), 255, 255, 255));
         if (vi + 1 < (int)g_view.size()) { Pen sp(Color(12, 255, 255, 255), px(1)); g.DrawLine(&sp, r.X + px(16), r.Y + rh - 0.5f, r.X + r.Width - px(16), r.Y + rh - 0.5f); }
         checkbox(g, r.X + px(16), r.Y + (rh - px(20)) / 2, px(20), it.selected, h, bl, g_view[vi]);
-        int tic = bl ? IC_LOCK : it.kind == Kind::RecycleBin ? IC_TRASH : (it.kind == Kind::RegKey || it.kind == Kind::RegValue) ? IC_REGISTRY : it.isDir ? IC_FOLDER : IC_FILE;
+        int tic = bl ? IC_LOCK : it.kind == Kind::RecycleBin ? IC_TRASH : (it.kind == Kind::RegKey || it.kind == Kind::RegValue) ? IC_REGISTRY : it.kind == Kind::Task ? IC_HISTORY : it.isDir ? IC_FOLDER : IC_FILE;
         ARGB icol = bl ? C_DANGER : (it.kind == Kind::RegKey || it.kind == Kind::RegValue) ? 0xFFA78BFA : cat.color;
         iconBadge(g, tic, r.X + px(66), r.Y + rh / 2, px(15), icol);
         float tx = r.X + px(96), tw2 = r.Width - px(96) - px(250);
@@ -1180,7 +1190,7 @@ static void pageDetail(Graphics& g, const RectF& c) {
         text(g, itemName(it), RectF(tx, r.Y + px(9), tw2, px(22)), 14.f, CA(C_TEXT, al), F_SEMI);
         text(g, itemParent(it), RectF(tx, r.Y + px(29), tw2, px(18)), 11.5f, CA(C_DIM, al), F_REG, AL_L, 1, TR_PATH);
         wstring sub = bl ? L"Bloqueado: " + it.blocked : it.note;
-        text(g, sub, RectF(tx, r.Y + px(46), tw2, px(17)), 11.f, C(bl ? C_DANGER : C_FAINT));
+        text(g, sub, RectF(tx, r.Y + px(46), tw2, px(17)), 11.f, C(bl ? C_DANGER : it.strong ? C_OK : C_FAINT));
         float sx = r.X + r.Width - px(240);
         text(g, fmtSize(it.size), RectF(sx, r.Y + px(14), px(150), px(24)), 15.f, CA(C_TEXT, al), F_SEMI, AL_R);
         RectF sb(sx + px(40), r.Y + px(42), px(110), px(5));
@@ -1204,7 +1214,7 @@ static void pageDetail(Graphics& g, const RectF& c) {
 
 // --------------------------------------------------------------- Restos de programas
 static void pageSearch(Graphics& g, const RectF& c) {
-    header(g, c, L"Restos de programas", L"Elimina todo rastro de un programa: carpetas, archivos, registro e inicio automático.");
+    header(g, c, L"Restos de programas", L"Desinstalación segura: desinstalador oficial y después todo rastro que deje en disco y registro.");
     RectF in = innerRect(c);
     RectF hero(in.X, in.Y, in.Width, px(300));
     card(g, hero, px(24));
@@ -1231,7 +1241,8 @@ static void pageSearch(Graphics& g, const RectF& c) {
     float cx = hero.X + px(40), cy = hero.Y + px(222);
     struct Ch { int ic; const wchar_t* s; };
     Ch chs[] = {{IC_DRIVE, L"Todas las unidades"}, {IC_FOLDER, L"AppData · Program Files · ProgramData"}, {IC_REGISTRY, L"Registro de Windows"},
-                {IC_BOLT, L"Inicio automático"}, {IC_SHIELD, L"Copia .reg antes de borrar"}};
+                {IC_BOLT, L"Inicio automático"}, {IC_EXTERNAL, L"Accesos directos"}, {IC_HISTORY, L"Tareas programadas"},
+                {IC_SHIELD, L"Copia de seguridad antes de borrar"}};
     for (auto& ch : chs) {
         float tw = textW(g, ch.s, 11.5f, F_SEMI) + px(38);
         if (cx + tw > hero.X + hero.Width - px(40)) { cx = hero.X + px(40); cy += px(32); }
@@ -1255,9 +1266,9 @@ static void pageSearch(Graphics& g, const RectF& c) {
     card(g, b, px(20));
     iconBadge(g, IC_INFO, b.X + px(36), b.Y + px(38), px(18), C_WARN);
     text(g, L"Cómo hacerlo bien", RectF(b.X + px(66), b.Y + px(24), b.Width - px(86), px(28)), 15.f, C(C_TEXT), F_SEMI);
-    text(g, L"1. Si el programa sigue instalado, Optimizalis te ofrecerá abrir su desinstalador oficial.\n"
-            L"2. Después busca sus restos y revisa la lista.\n"
-            L"3. Al terminar, repite la búsqueda para comprobar que no queda nada.",
+    text(g, L"1. Si sigue instalado, pulsa Desinstalar y limpiar: se espera a su desinstalador.\n"
+            L"2. Lo que sale en verde es suyo con seguridad y viene marcado; revisa el resto.\n"
+            L"3. Al terminar, Verificar de nuevo comprueba que no queda nada.",
          RectF(b.X + px(24), b.Y + px(64), b.Width - px(48), px(96)), 12.5f, C(C_DIM), F_REG, AL_L, 0, TR_NONE, true);
 }
 
@@ -1605,17 +1616,17 @@ static void drawModal(Graphics& g) {
         button(g, RectF(r.X + px(28), by, px(150), px(46)), L"Ver registro", A_OPEN_LOG, 0, B_GHOST, IC_DOC);
         if (g_delFromSearch) button(g, RectF(r.X + r.Width - px(28) - px(140) - px(200), by, px(190), px(46)), L"Verificar de nuevo", A_VERIFY_AGAIN, 0, B_SECONDARY, IC_SEARCH);
     } else if (g_modal == MD_INSTALLED) {
-        RectF r = modalFrame(g, px(600), px(330));
+        RectF r = modalFrame(g, px(620), px(370));
         iconBadge(g, IC_WARNING, r.X + px(54), r.Y + px(56), px(24), C_WARN);
         wstring nm = g_installed.empty() ? g_searchTerm : g_installed[0].name;
         text(g, L"\"" + nm + L"\" sigue instalado", RectF(r.X + px(96), r.Y + px(32), r.Width - px(120), px(32)), 20.f, C(C_TEXT), F_SEMI);
         text(g, g_installed.size() > 1 ? L"Y " + fmtNum(g_installed.size() - 1) + L" programa(s) más con ese nombre." : L"Encontrado en Programas y características.",
              RectF(r.X + px(96), r.Y + px(64), r.Width - px(120), px(22)), 13.f, C(C_DIM));
-        text(g, L"Para borrarlo bien, desinstálalo primero con su desinstalador oficial. Cuando termine, vuelve aquí y pulsa Buscar restos: Optimizalis encontrará y borrará todo lo que haya dejado.",
-             RectF(r.X + px(30), r.Y + px(116), r.Width - px(60), px(80)), 13.f, C(C_TEXT), F_REG, AL_L, 0, TR_CHAR, true);
+        text(g, L"Desinstalar y limpiar abre su desinstalador oficial, espera a que termine y busca todo lo que deje: carpetas, accesos directos, registro, tareas programadas y firewall. Lo que es suyo con seguridad aparecerá ya marcado; tú revisas y confirmas.",
+             RectF(r.X + px(30), r.Y + px(112), r.Width - px(60), px(130)), 13.f, C(C_TEXT), F_REG, AL_L, 0, TR_CHAR, true);
         float by = r.Y + r.Height - px(72);
-        button(g, RectF(r.X + r.Width - px(28) - px(210), by, px(210), px(46)), L"Abrir desinstalador", A_UNINSTALL, 0, B_PRIMARY, IC_EXTERNAL);
-        button(g, RectF(r.X + r.Width - px(28) - px(210) - px(210), by, px(200), px(46)), L"Buscar igualmente", A_SEARCH_ANYWAY, 0, B_SECONDARY, IC_SEARCH);
+        button(g, RectF(r.X + r.Width - px(28) - px(210), by, px(210), px(46)), L"Desinstalar y limpiar", A_UNINSTALL, 0, B_PRIMARY, IC_TRASH);
+        button(g, RectF(r.X + r.Width - px(28) - px(210) - px(210), by, px(200), px(46)), L"Solo buscar restos", A_SEARCH_ANYWAY, 0, B_SECONDARY, IC_SEARCH);
         button(g, RectF(r.X + px(24), by, px(110), px(46)), L"Cancelar", A_MODAL_CANCEL, 0, B_GHOST);
     } else if (g_modal == MD_INFO) {
         RectF r = modalFrame(g, px(520), px(250));
@@ -1791,17 +1802,28 @@ static void onAction(int id, int data, bool shift) {
     case A_OPEN_BACKUPS: CreateDirectoryW(backupDir().c_str(), nullptr); openPath(backupDir()); break;
     case A_OPEN_FOLDER: openPath(P.exeDir); break;
     case A_SEARCH_GO: if (!g_busy) searchGo(false); break;
-    case A_SEARCH_ANYWAY: g_modal = MD_NONE; runSearch(g_searchTerm); break;
+    case A_SEARCH_ANYWAY: {
+        g_modal = MD_NONE;
+        SearchReq req; req.term = g_searchTerm;
+        if (!g_installed.empty()) { req.hasProg = true; req.prog = g_installed[0]; }
+        runSearch(req);
+        break;
+    }
     case A_UNINSTALL:
         if (!g_installed.empty()) {
-            bool ok = launchUninstaller(g_installed[0]);
             g_modal = MD_NONE;
-            toast(ok ? L"Desinstalador abierto. Cuando termine, pulsa Buscar restos." : L"Se ha abierto Configuración > Aplicaciones", ok ? ACC1 : C_WARN);
+            SearchReq req; req.term = g_searchTerm; req.hasProg = true; req.prog = g_installed[0]; req.runUninstaller = true;
+            runSearch(req);
         }
         break;
     case A_SEARCH_LAST: if (g_searchDone) openDetail(&g_search, true); break;
     case A_VERIFY_AGAIN:
-        if (!g_searchTerm.empty() && !g_busy) { g_modal = MD_NONE; SetWindowTextW(g_edSearch, g_searchTerm.c_str()); runSearch(g_searchTerm); }
+        if (!g_searchTerm.empty() && !g_busy) {
+            g_modal = MD_NONE; SetWindowTextW(g_edSearch, g_searchTerm.c_str());
+            SearchReq req = g_lastReq; req.runUninstaller = false;  // se conserva la huella del programa
+            if (req.term.empty()) req.term = g_searchTerm;
+            runSearch(req);
+        }
         break;
     case A_SET_DEC: case A_SET_INC: {
         int s = id == A_SET_INC ? 1 : -1;
@@ -2002,13 +2024,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SEARCH_DONE: {
         joinWorker();
         bool trunc;
-        { std::lock_guard<std::mutex> l(g_resMx); g_search = std::move(g_resSearch); trunc = g_resTrunc; }
+        { std::lock_guard<std::mutex> l(g_resMx); g_search = std::move(g_resSearch); trunc = g_resTrunc; g_searchOut = g_resOut; }
         g_busy = false;
+        if (g_searchOut.uninst == 4) { navigate(PG_SEARCH); toast(L"Desinstalación cancelada: no se ha buscado nada", C_WARN); return 0; }
         g_searchDone = true;
         openDetail(&g_search, true);
+        size_t marked = 0;
+        for (auto& i : g_search.items) if (i.selected) ++marked;
         if (trunc) showInfo(L"Demasiadas coincidencias", L"Se han encontrado más de 5.000 elementos y la búsqueda se ha detenido. Usa un nombre más concreto para no arrastrar archivos que no tienen nada que ver.");
-        else toast(g_search.items.empty() ? L"No queda ningún resto de \"" + g_searchTerm + L"\"" : L"Encontrados " + fmtNum(g_search.items.size()) + L" elementos",
-                   g_search.items.empty() ? C_OK : ACC1);
+        else if (g_searchOut.uninst == 2)
+            showInfo(L"El programa sigue instalado", L"El desinstalador se cerró sin terminar (o se canceló). No se ha marcado nada: si borras ahora, el programa quedaría roto. Vuelve a intentarlo o revisa la lista a mano.");
+        else if (g_searchOut.uninst == 3)
+            showInfo(L"No se pudo abrir el desinstalador", g_searchOut.uninstErr + L". Se han buscado sus restos igualmente; no se ha marcado nada.");
+        else if (g_search.items.empty()) toast(L"No queda ningún resto de \"" + g_searchTerm + L"\"", C_OK);
+        else toast((g_searchOut.uninst == 1 ? L"Desinstalado. " : L"") + wstring(L"Encontrados ") + fmtNum(g_search.items.size()) + L" restos" +
+                   (marked ? L" · " + fmtNum(marked) + L" marcados como seguros" : L""), ACC1);
         return 0;
     }
     case WM_DEL_DONE: {

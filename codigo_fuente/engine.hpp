@@ -30,16 +30,18 @@ enum Icon {
     IC_NONE, IC_TEMP, IC_WINTEMP, IC_GLOBE, IC_APPS, IC_CODE, IC_UPDATE, IC_BUG, IC_IMAGE, IC_DOC,
     IC_WINDOW, IC_TRASH, IC_PROJECT, IC_BIG, IC_DUP, IC_DOWNLOAD, IC_GHOST, IC_HOME, IC_RADAR, IC_GRID,
     IC_SHIELD, IC_SETTINGS, IC_HISTORY, IC_LOCK, IC_CHECK, IC_REGISTRY, IC_FILE, IC_FOLDER, IC_EXTERNAL,
-    IC_BACK, IC_WARNING, IC_BOLT, IC_SPARKLE, IC_SEARCH, IC_X, IC_SORT, IC_DRIVE, IC_INFO, IC_PLUS, IC_MINUS
+    IC_BACK, IC_WARNING, IC_BOLT, IC_SPARKLE, IC_SEARCH, IC_X, IC_SORT, IC_DRIVE, IC_INFO, IC_PLUS, IC_MINUS, IC_ARCHIVE
 };
 
-enum class Kind { Path, RegKey, RegValue, RecycleBin };
+enum class Kind { Path, RegKey, RegValue, RecycleBin, Task };
 struct Item {
     Kind kind = Kind::Path;
     wstring path, note, blocked;
     bool isDir = false, selected = false, done = false, explicitOk = false;
+    bool strong = false;  // en la búsqueda de restos: pertenece al programa con seguridad
     uint64_t size = 0;
     uint64_t keptFiles = 0, keptBytes = 0;  // vídeos, audios y fotos que contiene y que se conservarán
+    wstring keepDir;  // comprimido ya extraído: carpeta con su contenido (se recomprueba antes de borrar)
     HKEY hive = nullptr; REGSAM view = 0; wstring subkey, valueName;
 };
 enum Level { LV_SAFE = 0, LV_REVIEW = 1, LV_PERSONAL = 2 };
@@ -70,7 +72,15 @@ struct DelResult {
     std::vector<std::pair<wstring, wstring>> errs;
     void err(const wstring& p, const wstring& m) { if (errs.size() < 500) errs.push_back({p, m}); }
 };
-struct Uninst { wstring name, publisher, location, uninstall, sub; HKEY hive = nullptr; REGSAM view = 0; bool sysComp = false; };
+struct Uninst { wstring name, publisher, location, uninstall, sub, key, icon; HKEY hive = nullptr; REGSAM view = 0; bool sysComp = false; };
+// Desinstalación segura: qué buscar y si antes se lanza el desinstalador oficial
+struct SearchReq { wstring term; bool hasProg = false; Uninst prog; bool runUninstaller = false; };
+struct SearchOut {
+    bool truncated = false, preselect = false;
+    int uninst = 0;  // 0 no se lanzó, 1 desinstalado, 2 sigue instalado, 3 no se pudo abrir, 4 cancelado
+    wstring uninstErr;
+    WVec terms;
+};
 struct DriveInfo { wstring root; uint64_t total = 0, freeB = 0; };
 struct LogEntry { wstring when, action, size, path; };
 struct Paths {
@@ -89,7 +99,7 @@ void saveSettings();
 
 // Trabajos largos (se ejecutan en un hilo aparte)
 std::vector<Category> scanAll(bool quick);
-Category searchProgram(const wstring& term, bool& truncated);
+Category searchProgram(const SearchReq& req, SearchOut& out);
 DelResult runDelete(std::vector<Item*>& sel);
 
 // Utilidades
@@ -99,6 +109,7 @@ void pruneCat(Category& c);
 void sortCat(Category& c);
 std::vector<Uninst> installedMatching(const wstring& term);
 bool launchUninstaller(const Uninst& u);
+bool findProgramEntry(const wstring& term, Uninst& out);  // entrada de desinstalación con ese nombre (aunque esté rota)
 bool validTerm(const wstring& term, wstring& why);
 void openLocation(const Item& it);
 void openPath(const wstring& p);

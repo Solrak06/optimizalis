@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <knownfolders.h>
 #include <sddl.h>
+#include <tlhelp32.h>
 #include <map>
 #include <set>
 #include <algorithm>
@@ -549,10 +550,11 @@ static std::vector<Uninst> readUninstall() {
             u.location.erase(std::remove(u.location.begin(), u.location.end(), L'"'), u.location.end());
             u.location = stripSlash(u.location);
             u.uninstall = regStr(hk, L"UninstallString");
+            u.icon = regStr(hk, L"DisplayIcon");
             u.sysComp = regDword(hk, L"SystemComponent") == 1;
             RegCloseKey(hk);
             if (u.name.empty()) continue;
-            u.hive = r.h; u.view = r.view; u.sub = sub;
+            u.hive = r.h; u.view = r.view; u.sub = sub; u.key = k;
             v.push_back(u);
         }
     }
@@ -782,11 +784,36 @@ static bool deleteRegValue(Item& it, DelResult& r) {
     return true;
 }
 
+static bool appZone(const wstring& n);
+static bool deleteTask(Item& it, DelResult& r);
+static bool archiveStillExtracted(const wstring& arc, wstring& base);
+// Tras borrar restos de un programa quedan carpetas vacías del fabricante: se quitan (solo si están vacías)
+static void removeEmptyParents(const wstring& p) {
+    wstring d = parentOf(p);
+    for (int i = 0; i < 3 && d.size() > 3; ++i) {
+        if (!G.check(d, true).empty() || !appZone(norm(d))) return;
+        if (!RemoveDirectoryW(lp(d).c_str())) return;  // falla si no está vacía
+        logLine(L"ELIMINADO  0 B  " + d + L"  (carpeta vacía)");
+        d = parentOf(d);
+    }
+}
+
 DelResult runDelete(std::vector<Item*>& sel) {
     DelResult r;
     g_work.stop = false;
     g_work.delTotal = sel.size();
     g_work.delIndex = 0;
+    // Un comprimido no se borra si también se va a borrar la carpeta donde está extraído
+    std::set<Item*> arcHold;
+    for (Item* it : sel) {
+        if (it->kind != Kind::Path || it->keepDir.empty()) continue;
+        wstring kd = norm(it->keepDir);
+        for (Item* o : sel)
+            if (o != it && o->kind == Kind::Path) {
+                wstring on = norm(o->path);
+                if (inside(on, kd) || inside(kd, on)) { arcHold.insert(it); break; }
+            }
+    }
     for (Item* it : sel) {
         if (g_work.stop) break;
         g_work.delIndex.fetch_add(1);
@@ -795,6 +822,17 @@ DelResult runDelete(std::vector<Item*>& sel) {
         case Kind::Path: {
             wstring why = G.check(it->path, it->explicitOk);  // comprobación final de seguridad
             if (!why.empty()) { r.err(it->path, L"BLOQUEADO: " + why); r.fail++; break; }
+            if (!it->keepDir.empty()) {  // comprimido ya extraído: se recomprueba la carpeta justo antes
+                wstring base;
+                if (arcHold.count(it)) {
+                    r.err(it->path, L"SE CONSERVA: también marcaste para borrar la carpeta donde está extraído (" + it->keepDir + L")");
+                    r.fail++; break;
+                }
+                if (exists(it->path) && !archiveStillExtracted(it->path, base)) {
+                    r.err(it->path, L"SE CONSERVA: la carpeta extraída ya no tiene todo su contenido (" + it->keepDir + L")");
+                    r.fail++; break;
+                }
+            }
             DWORD a = attrsOf(it->path);
             if (a == INVALID_FILE_ATTRIBUTES) { it->done = true; r.ok++; break; }
             uint64_t freed0 = r.freed, pend0 = r.pending, kept0 = r.kept, keptB0 = r.keptBytes;
@@ -805,6 +843,7 @@ DelResult runDelete(std::vector<Item*>& sel) {
             if (!exists(it->path)) {
                 it->done = true; r.ok++;
                 logLine(L"ELIMINADO  " + fmtSize(got) + L"  " + it->path);
+                if (it->explicitOk) removeEmptyParents(it->path);
             } else if (r.kept > kept0 && r.errs.size() == errs0) {
                 it->done = true; r.ok++;
                 logLine(L"ELIMINADO  " + fmtSize(got) + L"  " + it->path + L"  (conservados " + fmtNum(r.kept - kept0) +
@@ -845,6 +884,9 @@ DelResult runDelete(std::vector<Item*>& sel) {
             break;
         case Kind::RegValue:
             if (deleteRegValue(*it, r)) { it->done = true; r.ok++; } else r.fail++;
+            break;
+        case Kind::Task:
+            if (deleteTask(*it, r)) { it->done = true; r.ok++; } else r.fail++;
             break;
         }
     }
@@ -1037,8 +1079,11 @@ static wstring projectKind(const wstring& dir, const wstring& n) {
 }
 
 struct DupCand { wstring path; uint64_t size; uint64_t mtime; };
+enum ArcType { ARC_NONE = 0, ARC_ZIP, ARC_EXT };
+struct ArcCand { wstring path, stem; uint64_t size = 0; int type = ARC_NONE; };
 
-static void scanUserFiles(Category& proj, Category& large, std::vector<DupCand>& dups) {
+static int archiveType(const wstring& name, wstring& stem);
+static void scanUserFiles(Category& proj, Category& large, std::vector<DupCand>& dups, std::vector<ArcCand>& arcs) {
     WVec roots; roots.push_back(P.profile);
     std::set<wstring> sysSkip = {L"windows", L"program files", L"program files (x86)", L"programdata", L"users",
         L"$recycle.bin", L"system volume information", L"recovery", L"boot", L"efi", L"$winreagent", L"$windows.~bt",
@@ -1080,6 +1125,8 @@ static void scanUserFiles(Category& proj, Category& large, std::vector<DupCand>&
                 addPathItem(large, p, L"Modificado el " + fmtDate(mt) + (e.empty() ? L"" : L" · tipo " + e));
             }
             if (sz >= dupMin) dups.push_back({p, sz, mt});
+            ArcCand ac;
+            if ((ac.type = archiveType(fd.cFileName, ac.stem)) != ARC_NONE) { ac.path = p; ac.size = sz; arcs.push_back(ac); }
             return false;
         });
         if (g_work.stop) return;
@@ -1144,11 +1191,317 @@ static void findDuplicates(Category& c, std::vector<DupCand>& v) {
     }
 }
 
-static void scanDownloads(Category& c) {
+// ===================================================================
+//  Comprimidos ya extraídos: un ZIP/RAR/7z/TAR solo se propone si TODOS
+//  sus archivos están ya en una carpeta con el mismo nombre y tamaño.
+// ===================================================================
+struct ArcEntry { wstring rel; uint64_t size = 0; };
+struct ArcProof { wstring base; size_t strip = 0; std::vector<ArcEntry> es; };
+static std::mutex g_arcMx;
+static std::map<wstring, ArcProof> g_arcProof;  // comprimido (norm) -> dónde está extraído, para recomprobar al borrar
+
+static int archiveType(const wstring& name, wstring& stem) {
+    wstring l = lower(name);
+    static const wchar_t* ext[] = {L".tar.gz", L".tar.bz2", L".tar.xz", L".tar.zst", L".tgz", L".tbz2", L".txz", L".tar", L".7z", L".rar"};
+    for (auto e : ext) {
+        size_t n = wcslen(e);
+        if (l.size() > n && endsWith(l, e)) {
+            stem = name.substr(0, name.size() - n);
+            if (!wcscmp(e, L".rar")) {  // multivolumen nuevo (.part1.rar, .part2.rar...): no se trata
+                size_t k = lower(stem).rfind(L".part");
+                if (k != wstring::npos && k + 5 < stem.size() &&
+                    std::all_of(stem.begin() + k + 5, stem.end(), [](wchar_t c) { return iswdigit(c) != 0; })) return ARC_NONE;
+            }
+            return ARC_EXT;
+        }
+    }
+    if (l.size() > 4 && endsWith(l, L".zip")) { stem = name.substr(0, name.size() - 4); return ARC_ZIP; }
+    return ARC_NONE;
+}
+// Ruta relativa segura dentro del comprimido ("" = entrada de metadatos que se ignora). false = ruta peligrosa/rara
+static bool cleanRel(wstring name, wstring& rel) {
+    for (auto& ch : name) if (ch == L'/') ch = L'\\';
+    if (!name.empty() && name[0] == L'\\') return false;
+    if (name.find(L':') != wstring::npos) return false;
+    WVec parts; wstring cur;
+    for (size_t i = 0; i <= name.size(); ++i) {
+        if (i == name.size() || name[i] == L'\\') {
+            if (cur == L"..") return false;
+            if (!cur.empty() && cur != L".") parts.push_back(cur);
+            cur.clear();
+        } else cur += name[i];
+    }
+    rel.clear();
+    if (parts.empty()) return true;
+    wstring first = lower(parts.front()), last = lower(parts.back());
+    if (first == L"__macosx" || last == L".ds_store" || last == L"thumbs.db" || last == L"desktop.ini") return true;
+    for (size_t i = 0; i < parts.size(); ++i) { if (i) rel += L'\\'; rel += parts[i]; }
+    return true;
+}
+static uint16_t rd16(const unsigned char* p) { return uint16_t(p[0] | (p[1] << 8)); }
+static uint32_t rd32(const unsigned char* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24); }
+static uint64_t rd64(const unsigned char* p) { return uint64_t(rd32(p)) | (uint64_t(rd32(p + 4)) << 32); }
+static bool readAt(HANDLE h, uint64_t off, void* buf, DWORD n) {
+    LARGE_INTEGER li; li.QuadPart = (LONGLONG)off;
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
+    DWORD rd = 0;
+    return ReadFile(h, buf, n, &rd, nullptr) && rd == n;
+}
+static wstring fromCP(const std::string& s, UINT cp) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), nullptr, 0);
+    wstring w(n, L'\0');
+    MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+// Índice central del ZIP (con ZIP64 y nombres UTF-8); no descomprime nada
+static bool zipList(const wstring& path, uint64_t fsize, std::vector<ArcEntry>& out) {
+    if (fsize < 22) return false;
+    HANDLE h = CreateFileW(lp(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    struct Closer { HANDLE h; ~Closer() { CloseHandle(h); } } closer{h};
+    DWORD tailN = (DWORD)std::min<uint64_t>(fsize, 65557);
+    std::vector<unsigned char> t(tailN);
+    uint64_t tailOff = fsize - tailN;
+    if (!readAt(h, tailOff, t.data(), tailN)) return false;
+    long e = -1;
+    for (long i = (long)tailN - 22; i >= 0; --i) if (rd32(&t[i]) == 0x06054b50) { e = i; break; }
+    if (e < 0) return false;
+    const unsigned char* E = &t[e];
+    uint64_t disk = rd16(E + 4), cdDisk = rd16(E + 6), n = rd16(E + 10), cdSize = rd32(E + 12), cdOff = rd32(E + 16);
+    if (n == 0xFFFF || cdSize == 0xFFFFFFFF || cdOff == 0xFFFFFFFF) {  // ZIP64
+        uint64_t eocd = tailOff + e;
+        unsigned char L[20], Z[56];
+        if (eocd < 20 || !readAt(h, eocd - 20, L, 20) || rd32(L) != 0x07064b50) return false;
+        if (!readAt(h, rd64(L + 8), Z, 56) || rd32(Z) != 0x06064b50) return false;
+        disk = rd32(Z + 16); cdDisk = rd32(Z + 20); n = rd64(Z + 32); cdSize = rd64(Z + 40); cdOff = rd64(Z + 48);
+    }
+    if (disk != 0 || cdDisk != 0) return false;  // ZIP en varios trozos
+    if (n == 0 || n > 500000 || cdSize < 46 || cdSize > (256ULL << 20) || cdOff + cdSize > fsize) return false;
+    std::vector<unsigned char> cd((size_t)cdSize);
+    if (!readAt(h, cdOff, cd.data(), (DWORD)cdSize)) return false;
+    size_t pos = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        if (pos + 46 > cd.size() || rd32(&cd[pos]) != 0x02014b50) return false;
+        const unsigned char* c = &cd[pos];
+        uint16_t flags = rd16(c + 8), nl = rd16(c + 28), xl = rd16(c + 30), cl = rd16(c + 32);
+        uint64_t usz = rd32(c + 24);
+        uint32_t extAttr = rd32(c + 38);
+        if (pos + 46 + nl + xl + cl > cd.size()) return false;
+        std::string raw((const char*)c + 46, nl);
+        wstring name;
+        const unsigned char* x = c + 46 + nl;
+        for (size_t xp = 0; xp + 4 <= xl;) {
+            uint16_t id = rd16(x + xp), sz = rd16(x + xp + 2);
+            if (xp + 4 + sz > xl) break;
+            const unsigned char* d = x + xp + 4;
+            if (id == 0x0001 && usz == 0xFFFFFFFF && sz >= 8) usz = rd64(d);
+            else if (id == 0x7075 && sz > 5 && d[0] == 1) name = fromUtf8(std::string((const char*)d + 5, sz - 5));
+            xp += 4 + sz;
+        }
+        if (name.empty()) name = (flags & 0x800) ? fromUtf8(raw) : fromCP(raw, CP_OEMCP);
+        pos += 46 + nl + xl + cl;
+        bool isDir = !name.empty() && (name.back() == L'/' || name.back() == L'\\');
+        if (!isDir && (extAttr & FILE_ATTRIBUTE_DIRECTORY) && usz == 0) isDir = true;
+        if (isDir) continue;
+        ArcEntry en;
+        if (!cleanRel(name, en.rel)) return false;
+        if (en.rel.empty()) continue;
+        en.size = usz;
+        out.push_back(en);
+    }
+    return true;
+}
+// Ejecuta un programa sin ventana, con la salida a un archivo temporal y tiempo máximo
+static bool runToFile(const wstring& cmd, std::string& out, DWORD timeoutMs, DWORD& code) {
+    wchar_t tdir[MAX_PATH + 1], tfile[MAX_PATH + 1];
+    if (!GetTempPathW(MAX_PATH, tdir) || !GetTempFileNameW(tdir, L"opz", 0, tfile)) return false;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE fo = CreateFileW(tfile, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    bool ok = false;
+    if (fo != INVALID_HANDLE_VALUE && nul != INVALID_HANDLE_VALUE) {
+        STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = nul; si.hStdOutput = fo; si.hStdError = nul;
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> b(cmd.begin(), cmd.end()); b.push_back(0);
+        if (CreateProcessW(nullptr, b.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            DWORD w = WAIT_TIMEOUT;
+            for (DWORD waited = 0; waited < timeoutMs && !g_work.stop; waited += 200)
+                if ((w = WaitForSingleObject(pi.hProcess, 200)) == WAIT_OBJECT_0) break;
+            if (w != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 3000); }
+            else { GetExitCodeProcess(pi.hProcess, &code); ok = true; }
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        }
+    }
+    if (fo != INVALID_HANDLE_VALUE) CloseHandle(fo);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (ok) {
+        HANDLE fi = CreateFileW(tfile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (fi != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz{};
+            if (GetFileSizeEx(fi, &sz) && sz.QuadPart > 0 && sz.QuadPart < (64LL << 20)) {
+                out.resize((size_t)sz.QuadPart);
+                DWORD rd = 0;
+                if (!ReadFile(fi, &out[0], (DWORD)sz.QuadPart, &rd, nullptr) || rd != (DWORD)sz.QuadPart) ok = false;
+            } else ok = false;
+            CloseHandle(fi);
+        } else ok = false;
+    }
+    DeleteFileW(tfile);
+    return ok;
+}
+// RAR, 7z y TAR: se listan con el tar.exe de Windows (libarchive). Cualquier duda = no se propone.
+static bool tarList(const wstring& path, std::vector<ArcEntry>& out) {
+    wstring tar = join(P.windir, L"System32\\tar.exe");
+    if (!exists(tar)) return false;
+    std::string raw; DWORD code = 1;
+    if (!runToFile(L"\"" + tar + L"\" -tvf \"" + path + L"\"", raw, 60000, code) || code != 0) return false;
+    wstring txt = fromCP(raw, CP_ACP);
+    size_t a = 0;
+    while (a < txt.size()) {
+        size_t b = txt.find(L'\n', a);
+        if (b == wstring::npos) b = txt.size();
+        wstring line = txt.substr(a, b - a);
+        a = b + 1;
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (line.empty()) continue;
+        // modo enlaces usuario grupo tamaño mes día hora/año nombre
+        WVec tok; size_t p = 0;
+        for (int k = 0; k < 8; ++k) {
+            while (p < line.size() && line[p] == L' ') ++p;
+            size_t q = line.find(L' ', p);
+            if (q == wstring::npos) return false;
+            tok.push_back(line.substr(p, q - p));
+            p = q;
+        }
+        if (p + 1 >= line.size()) return false;
+        wstring name = line.substr(p + 1);
+        wchar_t m = tok[0].empty() ? 0 : tok[0][0];
+        if (m == L'd') continue;
+        if (m != L'-' || contains(name, L" link to ") || contains(name, L" -> ")) return false;  // enlaces: no se trata
+        if (tok[4].empty() || !std::all_of(tok[4].begin(), tok[4].end(), [](wchar_t c) { return iswdigit(c) != 0; })) return false;
+        ArcEntry en;
+        if (!cleanRel(name, en.rel)) return false;
+        if (en.rel.empty()) continue;
+        en.size = _wcstoui64(tok[4].c_str(), nullptr, 10);
+        out.push_back(en);
+    }
+    return !out.empty();
+}
+// ¿Están todos los archivos en base\ (quitando 'strip' caracteres de la ruta relativa) con el mismo tamaño?
+static bool verifyIn(const wstring& base, const std::vector<ArcEntry>& es, size_t strip, const wstring& arcNorm, uint64_t& bytes) {
+    bytes = 0;
+    if (es.empty() || !isDirPath(base)) return false;
+    for (auto& e : es) {
+        if (e.rel.size() <= strip) return false;
+        wstring f = join(base, e.rel.substr(strip));
+        uint64_t sz, mt; DWORD at;
+        if (!fileInfo(f, sz, mt, at) || (at & FILE_ATTRIBUTE_DIRECTORY) || sz != e.size) return false;
+        if (norm(f) == arcNorm) return false;
+        bytes += sz;
+    }
+    return true;
+}
+static wstring stripCopyNum(wstring s) {  // "carpeta (2)" -> "carpeta"
+    s = trim(s);
+    if (s.size() > 3 && s.back() == L')') {
+        size_t k = s.rfind(L'(');
+        if (k != wstring::npos && k + 1 < s.size() - 1 &&
+            std::all_of(s.begin() + k + 1, s.end() - 1, [](wchar_t c) { return iswdigit(c) != 0; })) s = trim(s.substr(0, k));
+    }
+    return s;
+}
+static bool findExtraction(const ArcCand& a, const std::vector<ArcEntry>& es, std::map<wstring, WVec>& subCache,
+                           wstring& base, size_t& strip, uint64_t& bytes) {
+    wstring par = parentOf(a.path), an = norm(a.path);
+    // Carpeta raíz común dentro del comprimido (para "extraer aquí" con la carpeta ya quitada)
+    size_t top = 0;
+    {
+        size_t k = es[0].rel.find(L'\\');
+        if (k != wstring::npos) {
+            wstring t = lower(es[0].rel.substr(0, k + 1));
+            bool all = true;
+            for (auto& e : es) if (e.rel.size() <= t.size() || lower(e.rel.substr(0, t.size())) != t) { all = false; break; }
+            if (all) top = t.size();
+        }
+    }
+    WVec names = {a.stem};
+    wstring s2 = stripCopyNum(a.stem);
+    if (!s2.empty() && lower(s2) != lower(a.stem)) names.push_back(s2);
+    WVec cands;
+    for (auto& n : names) cands.push_back(join(par, n));
+    if (!subCache.count(par)) listDir(par, subCache[par], true);
+    for (auto& d : subCache[par]) cands.push_back(d);
+    cands.push_back(par);  // "extraer aquí"
+    for (auto& kf : {P.desktop, P.documents, P.downloads, P.profile})
+        for (auto& n : names) { wstring d = join(kf, n); if (isDirPath(d)) cands.push_back(d); }
+    std::set<wstring> seen;
+    const ArcEntry& probe = es[0];
+    for (auto& c : cands) {
+        if (g_work.stop) return false;
+        if (!seen.insert(norm(c)).second) continue;
+        bool isPar = norm(c) == norm(par);
+        for (size_t st : {size_t(0), top}) {
+            if (st && isPar) continue;
+            if (probe.rel.size() <= st) continue;
+            uint64_t sz, mt; DWORD at;  // comprobación rápida con el primer archivo
+            if (!fileInfo(join(c, probe.rel.substr(st)), sz, mt, at) || sz != probe.size) continue;
+            if (verifyIn(c, es, st, an, bytes)) { base = c; strip = st; return true; }
+            if (!top) break;
+        }
+    }
+    return false;
+}
+static void scanArchives(Category& c, std::vector<ArcCand>& v, std::set<wstring>& found) {
+    { std::lock_guard<std::mutex> l(g_arcMx); g_arcProof.clear(); }
+    std::sort(v.begin(), v.end(), [](const ArcCand& x, const ArcCand& y) { return x.size > y.size; });
+    std::map<wstring, WVec> subCache;
+    ULONGLONG t0 = GetTickCount64();
+    int external = 0;
+    for (auto& a : v) {
+        if (g_work.stop) return;
+        tick(a.path);
+        wstring par = parentOf(a.path), le = extOf(a.path);
+        if (le == L".rar" && exists(join(par, a.stem + L".r00"))) continue;  // RAR multivolumen antiguo
+        if (le == L".zip" && exists(join(par, a.stem + L".z01"))) continue;  // ZIP en varios trozos
+        std::vector<ArcEntry> es;
+        bool ok;
+        if (a.type == ARC_ZIP) ok = zipList(a.path, a.size, es);
+        else {
+            if (external >= 400 || GetTickCount64() - t0 > 240000) continue;
+            ++external;
+            ok = tarList(a.path, es);
+        }
+        if (!ok || es.empty()) continue;
+        wstring base; size_t strip = 0; uint64_t bytes = 0;
+        if (!findExtraction(a, es, subCache, base, strip, bytes)) continue;
+        Item* it = addPathItem(c, a.path, L"Ya descomprimido en " + base + L" · " + fmtNum(es.size()) +
+                                              (es.size() == 1 ? L" archivo (" : L" archivos (") + fmtSize(bytes) +
+                                              L") comprobados por nombre y tamaño · la carpeta se conserva");
+        if (!it) continue;
+        it->keepDir = base;
+        std::lock_guard<std::mutex> l(g_arcMx);
+        g_arcProof[norm(a.path)] = ArcProof{base, strip, std::move(es)};
+        found.insert(norm(a.path));
+    }
+}
+static bool archiveStillExtracted(const wstring& arc, wstring& base) {
+    std::lock_guard<std::mutex> l(g_arcMx);
+    auto f = g_arcProof.find(norm(arc));
+    if (f == g_arcProof.end()) return false;
+    base = f->second.base;
+    uint64_t b = 0;
+    return verifyIn(f->second.base, f->second.es, f->second.strip, norm(arc), b);
+}
+
+static void scanDownloads(Category& c, const std::set<wstring>& skip) {
     static const std::set<wstring> inst = {L".exe", L".msi", L".msix", L".msixbundle", L".appx", L".iso",
                                            L".zip", L".rar", L".7z", L".dmg", L".img"};
     WVec kids; listDir(P.downloads, kids);
     for (auto& k : kids) {
+        if (skip.count(norm(k))) continue;  // ya está en "Comprimidos ya extraídos"
         uint64_t sz, mt; DWORD a;
         if (!fileInfo(k, sz, mt, a)) continue;
         int age = daysSince(mt);
@@ -1278,6 +1631,7 @@ std::vector<Category> scanAll(bool quick) {
     for (auto& d : defs) names.push_back(d.name);
     if (!quick) {
         names.push_back(L"Proyectos y archivos grandes");
+        names.push_back(L"Comprimidos ya extraídos");
         names.push_back(L"Archivos duplicados");
         names.push_back(L"Descargas antiguas");
         names.push_back(L"Restos de programas");
@@ -1303,19 +1657,31 @@ std::vector<Category> scanAll(bool quick) {
     }
     if (!quick && !g_work.stop) {
         std::vector<DupCand> dups;
+        std::vector<ArcCand> arcs;
+        std::set<wstring> arcFound;  // comprimidos ya propuestos: no se repiten en otras categorías
         Category& proj = mk(L"Proyectos", L"node_modules, entornos virtuales, carpetas build, target u obj... Se regeneran reinstalando o compilando el proyecto.", IC_PROJECT, 0xFFF59E0B, LV_REVIEW);
         Category& large = mk(L"Archivos grandes", L"Tus archivos de " + fmtNum(g_set.largeMB) + L" MB o más (los vídeos, fotos y audios nunca se proponen). Revisa cada uno: son tus datos.", IC_BIG, 0xFFF43F5E, LV_PERSONAL);
         stepBegin(si);
-        scanUserFiles(proj, large, dups);
+        scanUserFiles(proj, large, dups, arcs);
         stepEnd(si, proj.count() + large.count(), proj.total() + large.total());
         ++si;
+        if (!g_work.stop) {
+            Category& arc = mk(L"Comprimidos ya extraídos", L"ZIP, RAR, 7z y TAR cuyo contenido completo ya está descomprimido en una carpeta: cada archivo comprobado por nombre y tamaño. Solo se borra el comprimido; la carpeta se queda.", IC_ARCHIVE, 0xFFFB923C, LV_REVIEW);
+            stepBegin(si); scanArchives(arc, arcs, arcFound); stepEnd(si, arc.count(), arc.total()); ++si;
+            if (!arcFound.empty()) {
+                large.items.erase(std::remove_if(large.items.begin(), large.items.end(),
+                                                 [&](const Item& i) { return arcFound.count(norm(i.path)) > 0; }), large.items.end());
+                dups.erase(std::remove_if(dups.begin(), dups.end(),
+                                          [&](const DupCand& d) { return arcFound.count(norm(d.path)) > 0; }), dups.end());
+            }
+        }
         if (!g_work.stop) {
             Category& dup = mk(L"Archivos duplicados", L"Copias idénticas (mismo contenido byte a byte). El original indicado se conserva siempre.", IC_DUP, 0xFFFB7185, LV_PERSONAL);
             stepBegin(si); findDuplicates(dup, dups); stepEnd(si, dup.count(), dup.total()); ++si;
         }
         if (!g_work.stop) {
             Category& dl = mk(L"Descargas antiguas", L"Elementos de Descargas sin tocar hace " + std::to_wstring(g_set.downloadDays) + L" días o más, e instaladores y comprimidos.", IC_DOWNLOAD, 0xFFE879F9, LV_PERSONAL);
-            stepBegin(si); scanDownloads(dl); stepEnd(si, dl.count(), dl.total()); ++si;
+            stepBegin(si); scanDownloads(dl, arcFound); stepEnd(si, dl.count(), dl.total()); ++si;
         }
         if (!g_work.stop) {
             Category& lo = mk(L"Restos de programas", L"Carpetas sin programa instalado asociado y sin uso reciente, y entradas huérfanas del registro. Revisa antes de borrar.", IC_GHOST, 0xFFFACC15, LV_REVIEW);
@@ -1327,64 +1693,496 @@ std::vector<Category> scanAll(bool quick) {
 }
 
 // ===================================================================
-//  Búsqueda exhaustiva de restos de un programa
+//  Desinstalación segura: desinstalador oficial + búsqueda profunda de restos
 // ===================================================================
-static void searchRegistry(Category& c, const wstring& term) {
-    struct Root { HKEY h; wstring sub; REGSAM view; };
-    std::vector<Root> roots = {{HKEY_CURRENT_USER, L"Software", 0},
-                               {HKEY_LOCAL_MACHINE, L"SOFTWARE", KEY_WOW64_64KEY},
-                               {HKEY_LOCAL_MACHINE, L"SOFTWARE", KEY_WOW64_32KEY}};
-    std::set<wstring> seen;
-    auto addKey = [&](HKEY h, REGSAM view, const wstring& sub, const wstring& note, bool prot) {
+// Perfil del programa: con qué se reconoce cada resto suyo
+struct Trace {
+    WVec terms;                 // nombres (minúsculas) que deben aparecer en el nombre del archivo/clave
+    WVec dirs;                  // carpetas de instalación (norm)
+    std::set<wstring> exes;     // ejecutables del programa (minúsculas, con .exe)
+    bool hasProg = false;       // se conoce la entrada de "Programas y características"
+};
+
+static bool genericWord(const wstring& w) {
+    static const std::set<wstring> s = {
+        L"setup", L"install", L"installer", L"uninstall", L"update", L"updater", L"launcher", L"program", L"programs",
+        L"app", L"apps", L"application", L"game", L"games", L"tool", L"tools", L"client", L"service", L"helper",
+        L"common", L"shared", L"bin", L"runtime", L"driver", L"drivers", L"plugin", L"plugins", L"data", L"config",
+        L"cache", L"logs", L"temp", L"user", L"users", L"software", L"edition", L"free", L"beta", L"home", L"studio",
+        L"player", L"manager", L"viewer", L"editor", L"desktop", L"online", L"system", L"windows", L"microsoft",
+        L"x64", L"x86", L"64-bit", L"32-bit", L"version", L"current", L"files", L"local", L"roaming", L"default"};
+    return s.count(w) > 0;
+}
+// "Playnite 10.32 (x64)" -> "playnite"
+static wstring cleanName(const wstring& name) {
+    wstring s = lower(name);
+    size_t k = s.find(L" (");
+    if (k != wstring::npos) s = s.substr(0, k);
+    k = s.find(L" - ");
+    if (k != wstring::npos) s = s.substr(0, k);
+    WVec ws; wstring cur;
+    for (wchar_t c : s) { if (c == L' ') { if (!cur.empty()) ws.push_back(cur); cur.clear(); } else cur += c; }
+    if (!cur.empty()) ws.push_back(cur);
+    while (!ws.empty()) {
+        const wstring& w = ws.back();
+        bool ver = iswdigit(w[0]) || (w.size() > 1 && w[0] == L'v' && iswdigit(w[1]));
+        if (ver || w == L"x64" || w == L"x86" || w == L"64-bit" || w == L"32-bit") ws.pop_back(); else break;
+    }
+    wstring r;
+    for (auto& w : ws) { if (!r.empty()) r += L' '; r += w; }
+    return r;
+}
+static void addTerm(Trace& t, const wstring& raw) {
+    wstring w = lower(trim(raw)), why;
+    if (w.size() < 4 || genericWord(w) || !validTerm(w, why)) return;
+    if (std::find(t.terms.begin(), t.terms.end(), w) == t.terms.end()) t.terms.push_back(w);
+}
+static bool termMatch(const Trace& t, const wstring& lowerName) {
+    for (auto& w : t.terms) if (contains(lowerName, w)) return true;
+    return false;
+}
+// El nombre (sin extensión) es exactamente uno de los términos: "Playnite", "Playnite.lnk"
+static bool termExact(const Trace& t, const wstring& name) {
+    wstring b = alnum(name), e = alnum(extOf(name));
+    if (!e.empty() && b.size() > e.size() && endsWith(b, e)) b = b.substr(0, b.size() - e.size());
+    for (auto& w : t.terms) if (b == alnum(w)) return true;
+    return false;
+}
+// El texto (ruta, comando) apunta dentro de una carpeta del programa
+static bool refersTo(const Trace& t, const wstring& text) {
+    if (t.dirs.empty() || text.empty()) return false;
+    wstring s = norm(expandEnv(text));
+    for (auto& d : t.dirs) {
+        size_t k = s.find(d);
+        while (k != wstring::npos) {
+            size_t e = k + d.size();
+            if (e == s.size() || s[e] == L'\\' || s[e] == L'"' || s[e] == L' ' || s[e] == L',') return true;
+            k = s.find(d, k + 1);
+        }
+    }
+    return false;
+}
+static bool exeExact(const Trace& t, const wstring& name) { return t.exes.count(lower(name)) > 0; }
+
+// Carpetas donde un resto con el nombre exacto del programa es claramente suyo (no son archivos personales)
+static bool appZone(const wstring& n) {
+    for (const wstring& r : {P.local, P.roaming, P.localLow, P.programData, P.pf, P.pf86, P.smUser, P.smAll, P.temp})
+        if (!r.empty() && insideStrict(n, norm(r))) return true;
+    return false;
+}
+
+static void addDir(Trace& t, const wstring& dir) {
+    wstring d = stripSlash(trim(dir));
+    if (d.size() <= 3 || !G.check(d, true).empty()) return;  // carpeta esencial (Program Files, AppData...): no sirve como huella
+    wstring n = norm(d);
+    if (std::find(t.dirs.begin(), t.dirs.end(), n) == t.dirs.end()) t.dirs.push_back(n);
+}
+
+static Trace buildTrace(const wstring& termIn, const Uninst* u) {
+    Trace t;
+    wstring term = lower(trim(termIn));
+    if (!term.empty()) t.terms.push_back(term);  // lo que escribió el usuario siempre cuenta
+    if (!u) return t;
+    t.hasProg = true;
+    addTerm(t, cleanName(u->name));
+    wstring loc = u->location;
+    if (loc.empty() && !u->icon.empty()) {
+        wstring ic = exeFromCommand(u->icon);
+        size_t comma = ic.find(L',');
+        if (comma != wstring::npos) ic = ic.substr(0, comma);
+        if (ic.find(L'\\') != wstring::npos) loc = parentOf(ic);
+    }
+    if (loc.empty()) {
+        wstring un = exeFromCommand(u->uninstall);
+        wstring nl = lower(nameOf(un));
+        if (un.find(L'\\') != wstring::npos && nl != L"msiexec.exe" && nl != L"rundll32.exe") loc = parentOf(un);
+    }
+    if (!loc.empty()) {
+        addDir(t, loc);
+        if (!t.dirs.empty()) addTerm(t, nameOf(stripSlash(loc)));
+    }
+    wstring key = u->key;
+    if (endsWith(lower(key), L"_is1")) key = key.substr(0, key.size() - 4);
+    if (!key.empty() && key[0] != L'{') addTerm(t, key);
+    // Ejecutables del programa (se leen ANTES de desinstalar, después ya no existen)
+    for (auto& d : t.dirs) {
+        WVec kids; listDir(d, kids);
+        for (auto& k : kids) if (extOf(k) == L".exe") t.exes.insert(lower(nameOf(k)));
+        for (auto& k : kids) {
+            if (!isDirPath(k)) continue;
+            WVec sub; listDir(k, sub);
+            for (auto& s : sub) if (extOf(s) == L".exe") t.exes.insert(lower(nameOf(s)));
+        }
+    }
+    wstring ic = exeFromCommand(u->icon);
+    if (endsWith(lower(ic), L".exe")) t.exes.insert(lower(nameOf(ic)));
+    for (auto it = t.exes.begin(); it != t.exes.end();) {
+        wstring n = *it;
+        if (startsWith(n, L"unins") || n == L"uninstall.exe" || n == L"uninst.exe" || n == L"update.exe" || n == L"setup.exe")
+            it = t.exes.erase(it);
+        else ++it;
+    }
+    return t;
+}
+
+// --- Ejecutar el desinstalador oficial y esperar a que termine (también los procesos hijos) ---
+static uint64_t procCreated(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;
+    FILETIME c, e, k, u; uint64_t r = 0;
+    if (GetProcessTimes(h, &c, &e, &k, &u)) r = ftToU(c);
+    CloseHandle(h);
+    return r;
+}
+static bool startUninstaller(const wstring& cmdIn, DWORD& pid, wstring& err) {
+    wstring cmd = trim(expandEnv(cmdIn));
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> b(cmd.begin(), cmd.end()); b.push_back(0);
+    if (CreateProcessW(nullptr, b.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        pid = pi.dwProcessId; CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        return true;
+    }
+    DWORD e = GetLastError();
+    if (e != ERROR_ELEVATION_REQUIRED) { err = errMsg(e); return false; }
+    // Pide permisos de administrador (UAC)
+    wstring exe = exeFromCommand(cmd), args;
+    size_t k = lower(cmd).find(lower(exe));
+    if (k != wstring::npos) {
+        size_t end = k + exe.size();
+        if (end < cmd.size() && cmd[end] == L'"') ++end;
+        args = trim(cmd.substr(end));
+    }
+    SHELLEXECUTEINFOW sei{}; sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas"; sei.lpFile = exe.c_str(); sei.lpParameters = args.empty() ? nullptr : args.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) { err = L"No se concedieron permisos de administrador"; return false; }
+    pid = GetProcessId(sei.hProcess);
+    CloseHandle(sei.hProcess);
+    return true;
+}
+// Espera a que terminen el desinstalador y todo lo que lance (Inno Setup y NSIS se copian a Temp y siguen desde allí)
+static void waitProcessTree(DWORD root, uint64_t since) {
+    std::set<DWORD> tree = {root}, seenDead;
+    for (;;) {
+        if (g_work.stop) return;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return;
+        std::vector<std::pair<DWORD, DWORD>> all;  // pid, padre
+        PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) do all.push_back({pe.th32ProcessID, pe.th32ParentProcessID}); while (Process32NextW(snap, &pe));
+        CloseHandle(snap);
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            for (auto& p : all)
+                if (!tree.count(p.first) && !seenDead.count(p.first) && tree.count(p.second) && procCreated(p.first) >= since) {
+                    tree.insert(p.first); grew = true;
+                }
+        }
+        std::set<DWORD> present;
+        for (auto& p : all) present.insert(p.first);
+        for (DWORD id : tree) if (!present.count(id)) seenDead.insert(id);  // muertos: siguen en "tree" para reconocer a sus hijos
+        bool anyLive = false;
+        for (DWORD id : tree) if (!seenDead.count(id)) { anyLive = true; break; }
+        if (!anyLive) return;
+        Sleep(400);
+    }
+}
+static bool stillInstalled(const Uninst& u) {
+    if (!regKeyExists(u.hive, u.sub, u.view)) return false;
+    return uninstallerExists(u);
+}
+
+// --- Accesos directos (.lnk) que apuntan al programa aunque su nombre sea distinto ---
+static wstring lnkTarget(const wstring& path) {
+    wstring r;
+    IShellLinkW* sl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&sl))) return r;
+    IPersistFile* pf = nullptr;
+    if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf))) {
+        if (SUCCEEDED(pf->Load(path.c_str(), STGM_READ))) {
+            wchar_t b[MAX_PATH * 2] = {0};
+            if (SUCCEEDED(sl->GetPath(b, MAX_PATH * 2, nullptr, SLGP_RAWPATH))) r = b;
+            if (r.empty()) { wchar_t a[1024] = {0}; if (SUCCEEDED(sl->GetArguments(a, 1024))) r = a; }
+        }
+        pf->Release();
+    }
+    sl->Release();
+    return r;
+}
+static void searchShortcuts(Category& c, const Trace& t, std::set<wstring>& seen) {
+    if (t.dirs.empty() && t.exes.empty()) return;
+    wstring pubDesk = join(P.publicDir, L"Desktop");
+    wstring quick = join(P.roaming, L"Microsoft\\Internet Explorer\\Quick Launch");
+    for (const wstring& root : {P.desktop, pubDesk, P.smUser, P.smAll, quick}) {
+        if (!isDirPath(root)) continue;
+        walk(root, [&](const wstring& p, const WIN32_FIND_DATAW& fd, int) -> bool {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return true;
+            if (lower(extOf(p)) != L".lnk") return true;
+            wstring tg = lnkTarget(p);
+            if (refersTo(t, tg) || (!tg.empty() && exeExact(t, nameOf(tg)) && !exists(expandEnv(tg)))) {
+                if (!seen.insert(norm(p)).second) return true;
+                Item* it = addPathItem(c, p, L"Acceso directo al programa (" + shorten(tg, 70) + L")", true, true);
+                if (it && it->blocked.empty()) it->strong = true;
+            }
+            return true;
+        });
+    }
+}
+
+// --- Tareas programadas (actualizadores, arranques ocultos) ---
+static bool runCapture(const wstring& cmd, std::string& out, DWORD timeoutMs) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd, wr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = wr; si.hStdError = wr;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> b(cmd.begin(), cmd.end()); b.push_back(0);
+    if (!CreateProcessW(nullptr, b.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(rd); CloseHandle(wr); return false;
+    }
+    CloseHandle(wr);
+    char buf[8192]; DWORD n; ULONGLONG t0 = GetTickCount64();
+    while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n) {
+        out.append(buf, n);
+        if (GetTickCount64() - t0 > timeoutMs) break;
+    }
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return true;
+}
+static WVec csvRow(const wstring& line) {
+    WVec v; wstring cur; bool q = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        wchar_t ch = line[i];
+        if (q) { if (ch == L'"') { if (i + 1 < line.size() && line[i + 1] == L'"') { cur += L'"'; ++i; } else q = false; } else cur += ch; }
+        else if (ch == L'"') q = true;
+        else if (ch == L',') { v.push_back(cur); cur.clear(); }
+        else cur += ch;
+    }
+    v.push_back(cur);
+    return v;
+}
+static void searchTasks(Category& c, const Trace& t, std::set<wstring>& seen) {
+    std::string raw;
+    if (!runCapture(L"schtasks.exe /query /fo csv /v /nh", raw, 60000) || raw.empty()) return;
+    int n = MultiByteToWideChar(CP_OEMCP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    wstring all(n, L'\0');
+    MultiByteToWideChar(CP_OEMCP, 0, raw.data(), (int)raw.size(), &all[0], n);
+    size_t pos = 0;
+    while (pos < all.size()) {
+        size_t e = all.find(L'\n', pos);
+        wstring line = all.substr(pos, e == wstring::npos ? wstring::npos : e - pos);
+        pos = e == wstring::npos ? all.size() : e + 1;
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        WVec f = csvRow(line);
+        if (f.size() < 9) continue;
+        wstring name = f[1], run = f[8];
+        if (name.empty() || name[0] != L'\\') continue;
+        wstring ln = lower(name);
+        if (startsWith(ln, L"\\microsoft\\")) continue;
+        bool byDir = refersTo(t, run);
+        if (!byDir && !termMatch(t, lower(nameOf(name)))) continue;
+        if (!seen.insert(L"task:" + ln).second) continue;
+        Item it; it.kind = Kind::Task; it.path = name; it.explicitOk = true;
+        it.note = L"Tarea programada: " + shorten(run, 90);
+        if (!g_admin) it.note += L" · puede requerir administrador";
+        it.strong = byDir && t.hasProg;
+        c.items.push_back(it);
+    }
+}
+static bool deleteTask(Item& it, DelResult& r) {
+    CreateDirectoryW(backupDir().c_str(), nullptr);
+    static int counter = 0;
+    wstring file = join(backupDir(), stamp(true) + L"_tarea" + std::to_wstring(++counter) + L".xml");
+    std::string xml;
+    if (!runCapture(L"schtasks.exe /query /xml /tn \"" + it.path + L"\"", xml, 20000) || xml.find("<Task") == std::string::npos) {
+        r.err(it.path, L"No se pudo hacer copia de la tarea; por seguridad no se toca");
+        return false;
+    }
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, xml.data(), (DWORD)xml.size(), &w, nullptr); CloseHandle(h); }
+    DWORD code = 1;
+    if (!runHidden(L"schtasks.exe /delete /f /tn \"" + it.path + L"\"", 30000, code) || code != 0) {
+        r.err(it.path, g_admin ? L"No se pudo eliminar la tarea" : L"No se pudo eliminar la tarea (prueba elevando permisos)");
+        return false;
+    }
+    logLine(L"TAREA      eliminada  " + it.path + L"  (copia: " + file + L")");
+    return true;
+}
+
+// --- Registro ---
+static void enumValues(HKEY root, REGSAM view, const wstring& sub,
+                       const std::function<void(const wstring&, const wstring&)>& fn) {
+    HKEY h;
+    if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ | view, &h) != ERROR_SUCCESS) return;
+    DWORD maxName = 0, maxData = 0;
+    RegQueryInfoKeyW(h, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &maxName, &maxData, nullptr, nullptr);
+    std::vector<wchar_t> name(maxName + 2);
+    std::vector<BYTE> data(maxData + 4);
+    for (DWORD i = 0;; ++i) {
+        DWORD nl = maxName + 1, dl = maxData + 2, type = 0;
+        LONG e = RegEnumValueW(h, i, name.data(), &nl, nullptr, &type, data.data(), &dl);
+        if (e == ERROR_NO_MORE_ITEMS) break;
+        if (e != ERROR_SUCCESS) continue;
+        wstring vn(name.data(), nl), vd;
+        if (type == REG_SZ || type == REG_EXPAND_SZ) { data[dl] = 0; data[dl + 1] = 0; vd = (const wchar_t*)data.data(); }
+        fn(vn, vd);
+    }
+    RegCloseKey(h);
+}
+static wstring regDefault(HKEY root, REGSAM view, const wstring& sub) {
+    HKEY h; wstring r;
+    if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ | view, &h) != ERROR_SUCCESS) return r;
+    r = regStr(h, L"");
+    RegCloseKey(h);
+    return r;
+}
+static wstring regValueStr(HKEY root, REGSAM view, const wstring& sub, const wchar_t* val) {
+    HKEY h; wstring r;
+    if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ | view, &h) != ERROR_SUCCESS) return r;
+    r = regStr(h, val);
+    RegCloseKey(h);
+    return r;
+}
+
+static void searchRegistry(Category& c, const Trace& t, const Uninst* prog, bool progGone, std::set<wstring>& seen) {
+    auto addKey = [&](HKEY h, REGSAM view, const wstring& sub, const wstring& note, bool prot, bool strong) {
         wstring disp = regDisplay(h, view, sub);
         if (!seen.insert(lower(disp)).second) return;
         Item it; it.kind = Kind::RegKey; it.hive = h; it.view = view; it.subkey = sub; it.path = disp; it.note = note;
         if (prot) it.blocked = L"Clave esencial del registro";
         else if (h == HKEY_LOCAL_MACHINE && !g_admin) it.note += L" · requiere administrador";
+        it.strong = strong && !prot;
         c.items.push_back(it);
     };
+    auto addVal = [&](HKEY h, REGSAM view, const wstring& sub, const wstring& vn, const wstring& note, bool strong) {
+        Item it; it.kind = Kind::RegValue; it.hive = h; it.view = view; it.subkey = sub; it.valueName = vn;
+        it.path = regDisplay(h, view, sub) + L"\\" + vn;
+        if (!seen.insert(lower(it.path)).second) return;
+        it.note = note;
+        if (h == HKEY_LOCAL_MACHINE && !g_admin) it.note += L" · requiere administrador";
+        it.strong = strong;
+        c.items.push_back(it);
+    };
+    const bool sure = t.hasProg && progGone;
+
+    // 1. Configuración: HKCU/HKLM\Software\<programa> y Software\<fabricante>\<programa>
+    struct Root { HKEY h; wstring sub; REGSAM view; };
+    std::vector<Root> roots = {{HKEY_CURRENT_USER, L"Software", 0},
+                               {HKEY_LOCAL_MACHINE, L"SOFTWARE", KEY_WOW64_64KEY},
+                               {HKEY_LOCAL_MACHINE, L"SOFTWARE", KEY_WOW64_32KEY}};
     for (auto& r : roots) {
+        if (g_work.stop) return;
         for (auto& n1 : regEnumKeys(r.h, r.sub, r.view)) {
             wstring l1 = lower(n1);
             bool prot = regNameProtected(l1);
-            if (contains(l1, term)) { addKey(r.h, r.view, r.sub + L"\\" + n1, L"Configuración del programa en el registro", prot); continue; }
+            if (termMatch(t, l1)) { addKey(r.h, r.view, r.sub + L"\\" + n1, L"Configuración del programa en el registro", prot, sure && termExact(t, n1)); continue; }
             if (prot) continue;
             for (auto& n2 : regEnumKeys(r.h, r.sub + L"\\" + n1, r.view))
-                if (contains(lower(n2), term))
-                    addKey(r.h, r.view, r.sub + L"\\" + n1 + L"\\" + n2, L"Configuración en el registro (fabricante: " + n1 + L")", regNameProtected(lower(n2)));
+                if (termMatch(t, lower(n2)))
+                    addKey(r.h, r.view, r.sub + L"\\" + n1 + L"\\" + n2, L"Configuración en el registro (fabricante: " + n1 + L")",
+                           regNameProtected(lower(n2)), sure && termExact(t, n2));
         }
     }
+    // 2. Entrada de "Programas y características"
     for (auto& u : readUninstall()) {
-        if (!contains(lower(u.name), term)) continue;
+        bool own = prog && u.hive == prog->hive && u.view == prog->view && lower(u.sub) == lower(prog->sub);
+        if (!own && !termMatch(t, lower(u.name)) && !refersTo(t, u.location)) continue;
         wstring note = L"Entrada de \"Programas y características\": " + u.name;
-        if (uninstallerExists(u)) note += L" · el programa parece seguir instalado";
-        addKey(u.hive, u.view, u.sub, note, u.sysComp);
+        bool alive = uninstallerExists(u);
+        if (alive) note += L" · el programa parece seguir instalado";
+        addKey(u.hive, u.view, u.sub, note, u.sysComp, own && !alive);
     }
+    // 3. Arranque automático (Run, RunOnce) y su lista de aprobados del Administrador de tareas
     struct RR { HKEY h; REGSAM view; } rr[] = {{HKEY_CURRENT_USER, 0}, {HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY}, {HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY}};
+    std::set<wstring> runNames;
     for (auto& r : rr) {
-        for (auto sub : {L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce"}) {
-            HKEY h;
-            if (RegOpenKeyExW(r.h, sub, 0, KEY_READ | r.view, &h) != ERROR_SUCCESS) continue;
-            DWORD maxName = 0, maxData = 0;
-            RegQueryInfoKeyW(h, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &maxName, &maxData, nullptr, nullptr);
-            std::vector<wchar_t> name(maxName + 2);
-            std::vector<BYTE> data(maxData + 4);
-            for (DWORD i = 0;; ++i) {
-                DWORD nl = maxName + 1, dl = maxData + 2, type = 0;
-                LONG e = RegEnumValueW(h, i, name.data(), &nl, nullptr, &type, data.data(), &dl);
-                if (e == ERROR_NO_MORE_ITEMS) break;
-                if (e != ERROR_SUCCESS) continue;
-                wstring vn(name.data(), nl), vd;
-                if (type == REG_SZ || type == REG_EXPAND_SZ) { data[dl] = 0; data[dl + 1] = 0; vd = (const wchar_t*)data.data(); }
-                if (contains(lower(vn), term) || contains(lower(vd), term)) {
-                    Item it; it.kind = Kind::RegValue; it.hive = r.h; it.view = r.view; it.subkey = sub; it.valueName = vn;
-                    it.path = regDisplay(r.h, r.view, sub) + L"\\" + vn;
-                    it.note = L"Arranque automático: " + shorten(vd, 90);
-                    if (r.h == HKEY_LOCAL_MACHINE && !g_admin) it.note += L" · requiere administrador";
-                    if (seen.insert(lower(it.path)).second) c.items.push_back(it);
+        for (const wchar_t* sub : {L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce"}) {
+            enumValues(r.h, r.view, sub, [&](const wstring& vn, const wstring& vd) {
+                bool byDir = refersTo(t, vd);
+                if (byDir || termMatch(t, lower(vn)) || termMatch(t, lower(vd))) {
+                    runNames.insert(lower(vn));
+                    addVal(r.h, r.view, sub, vn, L"Arranque automático: " + shorten(vd, 90), sure && byDir);
                 }
+            });
+        }
+    }
+    for (auto& r : rr) {
+        for (const wchar_t* sub : {L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+                                   L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32"}) {
+            enumValues(r.h, r.view, sub, [&](const wstring& vn, const wstring&) {
+                if (runNames.count(lower(vn)) || termMatch(t, lower(vn)))
+                    addVal(r.h, r.view, sub, vn, L"Estado de inicio automático (Administrador de tareas)", sure);
+            });
+        }
+    }
+    if (g_work.stop) return;
+    // 4. Protocolos y tipos de archivo (Software\Classes): "playnite://", ProgIDs...
+    static const std::set<wstring> classProt = {L"*", L"directory", L"folder", L"drive", L"allfilesystemobjects", L"exefile",
+        L"lnkfile", L"http", L"https", L"mailto", L"file", L"clsid", L"interface", L"typelib", L"appid", L"applications",
+        L"systemfileassociations", L"local settings", L"wow6432node", L"mime", L"protocols", L"unknown", L"desktopbackground"};
+    struct CR { HKEY h; REGSAM view; } cr[] = {{HKEY_CURRENT_USER, 0}, {HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY}};
+    for (auto& r : cr) {
+        wstring base = r.h == HKEY_CURRENT_USER ? L"Software\\Classes" : L"SOFTWARE\\Classes";
+        for (auto& n1 : regEnumKeys(r.h, base, r.view)) {
+            if (g_work.stop) return;
+            wstring l1 = lower(n1);
+            if (l1.empty() || l1[0] == L'.' || classProt.count(l1)) continue;
+            wstring sub = base + L"\\" + n1;
+            if (termMatch(t, l1)) {
+                addKey(r.h, r.view, sub, L"Protocolo o tipo de archivo del programa", false, sure && termExact(t, n1));
+                continue;
             }
-            RegCloseKey(h);
+            if (t.dirs.empty()) continue;
+            wstring cmd = regDefault(r.h, r.view, sub + L"\\shell\\open\\command");
+            if (cmd.empty()) cmd = regDefault(r.h, r.view, sub + L"\\DefaultIcon");
+            if (refersTo(t, cmd)) addKey(r.h, r.view, sub, L"Asociación que abre el programa: " + shorten(cmd, 80), false, sure);
+        }
+        for (auto& e : t.exes) {
+            wstring sub = base + L"\\Applications\\" + e;
+            if (regKeyExists(r.h, sub, r.view)) addKey(r.h, r.view, sub, L"Registro de \"Abrir con\" del programa", false, sure);
+        }
+    }
+    // 5. App Paths (para que Windows encuentre el .exe)
+    for (auto& r : rr) {
+        wstring base = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths";
+        for (auto& n1 : regEnumKeys(r.h, base, r.view)) {
+            wstring sub = base + L"\\" + n1;
+            bool byDir = refersTo(t, regDefault(r.h, r.view, sub));
+            if (byDir || exeExact(t, n1) || termMatch(t, lower(n1)))
+                addKey(r.h, r.view, sub, L"Ruta de la aplicación (App Paths)", false, sure && (byDir || exeExact(t, n1)));
+        }
+    }
+    // 6. Huellas que Windows guarda de cada .exe ejecutado
+    if (!t.dirs.empty()) {
+        struct VL { HKEY h; REGSAM view; const wchar_t* sub; const wchar_t* note; bool byData; } vl[] = {
+            {HKEY_CURRENT_USER, 0, L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache", L"Caché de nombres de programas (MuiCache)", false},
+            {HKEY_CURRENT_USER, 0, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store", L"Asistente de compatibilidad de programas", false},
+            {HKEY_CURRENT_USER, 0, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", L"Modo de compatibilidad configurado", false},
+            {HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", L"Modo de compatibilidad configurado", false},
+            {HKEY_CURRENT_USER, 0, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\AppSwitched", L"Historial de uso de la barra de tareas", false},
+            {HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules", L"Regla del Firewall de Windows", true}};
+        for (auto& v : vl) {
+            enumValues(v.h, v.view, v.sub, [&](const wstring& vn, const wstring& vd) {
+                if (refersTo(t, v.byData ? vd : vn))
+                    addVal(v.h, v.view, v.sub, vn, wstring(v.note) + L": " + shorten(v.byData ? vd : vn, 80), sure);
+            });
+        }
+    }
+    // 7. Servicios cuyo ejecutable estaba en la carpeta del programa y ya no existe
+    if (!t.dirs.empty()) {
+        wstring base = L"SYSTEM\\CurrentControlSet\\Services";
+        for (auto& n1 : regEnumKeys(HKEY_LOCAL_MACHINE, base, KEY_WOW64_64KEY)) {
+            wstring sub = base + L"\\" + n1;
+            wstring img = regValueStr(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, sub, L"ImagePath");
+            if (!refersTo(t, img)) continue;
+            wstring exe = exeFromCommand(img);
+            if (exists(exe)) continue;  // sigue instalado: lo quita su desinstalador
+            addKey(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, sub, L"Servicio huérfano: " + shorten(img, 80) + L" · se aplica al reiniciar", false, false);
         }
     }
 }
@@ -1404,7 +2202,20 @@ std::vector<Uninst> installedMatching(const wstring& termIn) {
     std::vector<Uninst> v;
     for (auto& u : readUninstall())
         if (contains(lower(u.name), term) && !u.sysComp && !u.uninstall.empty() && uninstallerExists(u)) v.push_back(u);
+    // primero el que mejor coincide: nombre exacto, luego el más corto
+    std::stable_sort(v.begin(), v.end(), [&](const Uninst& a, const Uninst& b) {
+        bool ea = alnum(cleanName(a.name)) == alnum(term), eb = alnum(cleanName(b.name)) == alnum(term);
+        if (ea != eb) return ea;
+        return a.name.size() < b.name.size();
+    });
     return v;
+}
+bool findProgramEntry(const wstring& termIn, Uninst& out) {
+    wstring term = alnum(trim(termIn));
+    if (term.empty()) return false;
+    for (auto& u : readUninstall())
+        if (!u.sysComp && alnum(cleanName(u.name)) == term) { out = u; return true; }
+    return false;
 }
 
 bool launchUninstaller(const Uninst& u) {
@@ -1418,22 +2229,52 @@ bool launchUninstaller(const Uninst& u) {
     return false;
 }
 
-Category searchProgram(const wstring& termIn, bool& truncated) {
-    wstring term = lower(trim(termIn));
+Category searchProgram(const SearchReq& req, SearchOut& out) {
+    const Uninst* prog = req.hasProg ? &req.prog : nullptr;
+    wstring term = lower(trim(req.term));
     g_work.stop = false;
     g_work.count = 0;
+    out = SearchOut();
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     Category c;
-    c.name = L"Restos de \"" + trim(termIn) + L"\"";
-    c.desc = L"Todo lo que contiene \"" + trim(termIn) + L"\" en su nombre, en disco y en el registro. Comprueba que cada elemento pertenece de verdad a ese programa.";
+    wstring shown = prog ? prog->name : trim(req.term);
+    c.name = L"Restos de \"" + shown + L"\"";
     c.icon = IC_GHOST; c.color = 0xFFA78BFA; c.level = LV_REVIEW;
+    Trace t = buildTrace(req.term, prog);
+    out.terms = t.terms;
+
     WVec drv = fixedDrives(), names;
+    if (req.runUninstaller && prog) names.push_back(L"Desinstalador oficial de " + prog->name);
     for (auto& d : drv) names.push_back(L"Unidad " + d.substr(0, 2));
+    names.push_back(L"Accesos directos y tareas programadas");
     names.push_back(L"Registro de Windows");
     setSteps(names);
+    size_t si = 0;
+
+    if (req.runUninstaller && prog) {
+        stepBegin(si);
+        { std::lock_guard<std::mutex> l(g_work.m); g_work.current = L"Esperando a que termine el desinstalador…"; }
+        DWORD pid = 0; wstring err;
+        uint64_t since = nowFT() - 20000000ULL;  // margen de 2 s
+        if (startUninstaller(prog->uninstall, pid, err)) {
+            logLine(L"DESINSTALA " + prog->name + L"  (" + prog->uninstall + L")");
+            waitProcessTree(pid, since);
+            if (g_work.stop) { stepEnd(si, 0, 0); if (SUCCEEDED(coHr)) CoUninitialize(); out.uninst = 4; return c; }
+            Sleep(1500);  // Windows libera los archivos que el desinstalador acaba de soltar
+            out.uninst = stillInstalled(*prog) ? 2 : 1;
+        } else {
+            out.uninst = 3; out.uninstErr = err;
+        }
+        stepEnd(si, 0, 0);
+        ++si;
+    }
+    const bool progGone = prog && !stillInstalled(*prog);
+    const bool sure = t.hasProg && progGone;
+    out.preselect = sure;
+
     const wstring nWin = norm(P.windir);
     const size_t limit = 5000;
-    truncated = false;
-    size_t si = 0;
+    std::set<wstring> seen;
     for (auto& d : drv) {
         if (g_work.stop) break;
         stepBegin(si);
@@ -1445,9 +2286,16 @@ Category searchProgram(const wstring& termIn, bool& truncated) {
                 if (ln == L"system volume information" || ln == L"$recycle.bin") return false;
                 if (ln == L"windows" && inside(norm(p), nWin)) return false;
             }
-            if (contains(ln, term)) {
-                addPathItem(c, p, isDir ? L"Carpeta" : L"Archivo", true, true);
-                if (c.items.size() >= limit) { truncated = true; g_work.stop = true; }
+            wstring np = norm(p);
+            bool inDir = false;
+            for (auto& dd : t.dirs) if (np == dd) { inDir = true; break; }
+            if (inDir || termMatch(t, ln)) {
+                if (!seen.insert(np).second) return false;
+                bool strong = sure && (inDir || (termExact(t, fd.cFileName) && appZone(np)));
+                wstring note = inDir ? L"Carpeta de instalación del programa" : isDir ? L"Carpeta" : L"Archivo";
+                Item* it = addPathItem(c, p, note, true, true);
+                if (it && it->blocked.empty()) it->strong = strong;
+                if (c.items.size() >= limit) { out.truncated = true; g_work.stop = true; }
                 return false;
             }
             return true;
@@ -1456,16 +2304,40 @@ Category searchProgram(const wstring& termIn, bool& truncated) {
         stepEnd(si, c.items.size() - before, sz);
         ++si;
     }
-    bool userStop = g_work.stop && !truncated;
+    bool userStop = g_work.stop && !out.truncated;
     if (!userStop) {
         g_work.stop = false;
         stepBegin(si);
         size_t before = c.items.size();
-        searchRegistry(c, term);
+        { std::lock_guard<std::mutex> l(g_work.m); g_work.current = L"Accesos directos…"; }
+        searchShortcuts(c, t, seen);
+        { std::lock_guard<std::mutex> l(g_work.m); g_work.current = L"Tareas programadas…"; }
+        searchTasks(c, t, seen);
+        stepEnd(si, c.items.size() - before, 0);
+        ++si;
+        stepBegin(si);
+        before = c.items.size();
+        searchRegistry(c, t, prog, progGone, seen);
         stepEnd(si, c.items.size() - before, 0);
     }
+    for (auto& it : c.items) {
+        // un .lnk encontrado por nombre: si apunta al programa, también es suyo
+        if (sure && !it.strong && it.blocked.empty() && it.kind == Kind::Path && !it.isDir && lower(extOf(it.path)) == L".lnk" &&
+            refersTo(t, lnkTarget(it.path)))
+            { it.strong = true; it.note = L"Acceso directo al programa"; }
+        if (!sure || !it.blocked.empty()) it.strong = false;  // con el programa aún instalado no se marca nada
+        if (it.strong) { it.note += L" · coincidencia segura"; if (sure) it.selected = true; }
+    }
+    wstring termsTxt;
+    for (auto& w : t.terms) termsTxt += (termsTxt.empty() ? L"\"" : L", \"") + w + L"\"";
+    c.desc = L"Rastros encontrados por nombre (" + termsTxt + L")" +
+             (t.dirs.empty() ? wstring() : L", por su carpeta de instalación y por sus ejecutables") +
+             L", en disco, accesos directos, tareas programadas y registro. " +
+             (sure ? L"Lo marcado es suyo con seguridad; revisa el resto antes de borrar."
+                   : L"Comprueba que cada elemento pertenece de verdad a ese programa.");
     sortCat(c);
     if (userStop) g_work.stop = true;
+    if (SUCCEEDED(coHr)) CoUninitialize();
     return c;
 }
 
@@ -1480,6 +2352,8 @@ void openLocation(const Item& it) {
         ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
     } else if (it.kind == Kind::RecycleBin) {
         ShellExecuteW(nullptr, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (it.kind == Kind::Task) {
+        ShellExecuteW(nullptr, L"open", L"taskschd.msc", nullptr, nullptr, SW_SHOWNORMAL);
     } else {
         HKEY h;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Regedit", 0, nullptr, 0,

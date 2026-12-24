@@ -12,15 +12,30 @@ PANTALLAS
   Resultados           Cada categoría en su tarjeta (temporales, cachés de
                        navegadores, aplicaciones y desarrollo, Windows Update,
                        volcados, miniaturas, Windows.old, papelera, proyectos,
-                       archivos grandes, duplicados, descargas y restos).
+                       archivos grandes, comprimidos ya extraídos, duplicados,
+                       descargas y restos).
                        Verde = seguro · Amarillo = revisar · Rojo = personal.
+  Comprimidos          ZIP, RAR, 7z y TAR ya descomprimidos. Solo aparecen si TODOS
+  ya extraídos         sus archivos están en una carpeta con el mismo nombre y
+                       tamaño (la del mismo nombre, otra a su lado, "extraer aquí"
+                       o la del mismo nombre en Escritorio, Documentos o Descargas).
+                       Se borra solo el comprimido; la carpeta se queda. Justo antes
+                       de borrar se vuelve a comprobar, y si también marcaste esa
+                       carpeta para borrar, el comprimido se conserva.
   Detalle              Lista de elementos con filtro, orden por tamaño o nombre,
                        selección con clic (Mayús+clic para rangos, Ctrl+A todo),
                        botón para abrir la ubicación y doble clic para verla.
-  Restos de programas  Búsqueda exhaustiva por nombre en todas las unidades y en el
-                       registro (configuración, desinstalación, inicio automático).
-                       Si el programa sigue instalado ofrece abrir su desinstalador
-                       oficial. Después puedes "Verificar de nuevo" que no quede nada.
+  Restos de programas  Desinstalación segura. Si el programa sigue instalado,
+                       "Desinstalar y limpiar" abre su desinstalador oficial, espera
+                       a que termine (también sus procesos hijos) y busca todo lo que
+                       deje: por nombre, por su carpeta de instalación y por sus .exe.
+                       Mira en todas las unidades, accesos directos (aunque se llamen
+                       distinto), tareas programadas, registro (configuración,
+                       protocolos, App Paths, inicio automático, firewall, huellas de
+                       Windows) y servicios huérfanos. Lo que es suyo con seguridad
+                       aparece en verde y ya marcado. Las tareas se copian en .xml y
+                       las claves en .reg antes de borrar; las carpetas que quedan
+                       vacías también se quitan. "Verificar de nuevo" lo comprueba.
   Protección           Qué está bloqueado y por qué.
   Historial            Todo lo eliminado, con el total liberado.
   Ajustes              Umbrales del análisis, color de acento, animaciones y permisos.
