@@ -1,4 +1,5 @@
 // todo.hpp - Las cabeceras del sistema, para precompilarlas una vez (lo usa el Makefile).
+#include <winsock2.h>  // antes que windows.h
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>

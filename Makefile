@@ -5,10 +5,10 @@ CXX = g++
 O ?= obj
 OPT ?= -O2
 CXXFLAGS = -std=c++17 $(OPT) -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I.
-LIBS = -static -static-libgcc -static-libstdc++ -lgdiplus -loleacc -loleaut32 -lcomctl32 -lcomdlg32 -lshell32 -lshlwapi -lwindowscodecs -lole32 -luuid -lgdi32 -lmsimg32 -lbcrypt -ladvapi32 -luxtheme -ldwmapi -lpowrprof -lversion -lpsapi -luser32
-LIS = Dibujo Ventana Iconos Ficha GuiUtil GuiAccesible Json Rutas Fecha Agenda
+LIBS = -static -static-libgcc -static-libstdc++ -lgdiplus -loleacc -loleaut32 -lcomctl32 -lcomdlg32 -lshell32 -lshlwapi -lwindowscodecs -lole32 -luuid -lgdi32 -lmsimg32 -lbcrypt -ladvapi32 -luxtheme -ldwmapi -lpowrprof -lversion -lpsapi -lws2_32 -liphlpapi -luser32
+LIS = Dibujo Ventana Iconos Ficha GuiUtil GuiAccesible Json Rutas Fecha Agenda Movil
 MOTOR = Base Guarda Registro Borrado Indice Comprimidos Programas Analisis Puesta
-APP = main Acciones Inicio Limpieza Espacio Buscar Programa Equipo Protegido Ajustes Ejemplo
+APP = main Acciones Inicio Limpieza Espacio Buscar Programa Equipo Protegido Ajustes Ejemplo Telefono
 EXE ?= Optimizalis.exe
 
 $(EXE): $(LIS:%=$(O)/%.o) $(MOTOR:%=$(O)/%.o) $(APP:%=$(O)/%.o) $(O)/recursos.res | $(O)/default-manifest.o

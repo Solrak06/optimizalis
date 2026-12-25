@@ -26,6 +26,7 @@ enum Accion {
     A_COMANDOS, A_COMANDO, A_CERRAR_COMANDOS, A_BLOQUEO,  // BLOQUEO: el fondo de una caja, no hace nada
     A_CAMPO,                                              // un campo de escribir (dato = su id)
     A_CERRAR_MENU, A_SECCION, A_MODO, A_DESHACER, A_REHACER, A_TEXTO_MAS, A_TEXTO_MENOS, A_TEXTO_NORMAL,
+    A_MOVIL,                                              // el QR para seguir en el telefono (Movil.hpp)
     A_PROPIAS = 1000                                      // desde aqui, las del programa
 };
 
@@ -88,6 +89,7 @@ struct Campo {
     HFONT letra = NULL;
 };
 
+struct EnMovil;
 struct Programa {
     virtual ~Programa() {}
     virtual const wchar_t* nombre() const = 0;
@@ -123,6 +125,8 @@ struct Programa {
     virtual bool mensaje(UINT, WPARAM, LPARAM) { return false; }
     virtual void apariencia() {}                                      // poner el tema segun los ajustes
     virtual bool cerrar() { return true; }
+    virtual bool hayMovil() const { return false; }                   // si se puede usar desde el telefono: sale su boton en la barra
+    virtual bool enMovil(EnMovil&) { return false; }                  // que ofrece alli (Movil.hpp)
     virtual bool bloqueado() const { return false; }                  // solo se atienden los botones de la ventana y lo que pinte su capa
     virtual void colocacion(const WINDOWPLACEMENT&) {}                // para recordarla
 };

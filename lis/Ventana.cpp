@@ -1,5 +1,6 @@
 // Ventana.cpp - La ventana comun: mensajes, menu lateral, avisos, menus y campos de escribir.
 #include "Lis.hpp"
+#include "Movil.hpp"
 
 #include <shellapi.h>
 #include <windowsx.h>
@@ -730,6 +731,7 @@ void ejecutar(Estado* s, int accion, int dato) {
         case A_MAXIMIZAR: ShowWindow(s->ventana, IsZoomed(s->ventana) ? SW_RESTORE : SW_MAXIMIZE); return;
         case A_CERRAR: PostMessageW(s->ventana, WM_CLOSE, 0, 0); return;
         case A_SECCION: irA(s, dato); return;
+        case A_MOVIL: movil::abrir(s); return;
         default: s->prog->ejecutar(accion, dato); repintar(s);
     }
 }
@@ -798,6 +800,8 @@ const ULONG_PTR ARCHIVOS = 0x4C495331;  // «LIS1»
 const ULONG_PTR RECADO = 0x4C495332;    // «LIS2»: una linea para apuntar
 const LRESULT HECHO = 7, CERRADO_CON_CLAVE = 8, AHORA_NO = 9;  // lo que contesta
 
+int huecoBarra(Estado* s) { return 3 * E(s, 46) + E(s, s->prog->hayMovil() ? 100 : 60); }  // los botones de la derecha
+
 void pintarBarraTitulo(Estado* s, HDC dc, RECT b) {
     const gui::Tema& tm = gui::tema();
     const COLORREF fondo = gui::colorBarraSuperior(), tinta = gui::textoBarraSuperior();
@@ -812,7 +816,7 @@ void pintarBarraTitulo(Estado* s, HDC dc, RECT b) {
         texto(dc, s->f.negrita, gui::tintaSobre(tm.acento), nombre.substr(0, 1), u, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     texto(dc, s->f.nombre, tinta, nombre, rect(x + E(s, 36), 0, E(s, 150), h), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    const int izquierda = b.left + anchoLado(s) + E(s, 22), derecha = b.right - 3 * E(s, 46) - E(s, 60);
+    const int izquierda = b.left + anchoLado(s) + E(s, 22), derecha = b.right - huecoBarra(s);
     s->enBarra = s->prog->pintarEnBarra(dc, {izquierda, b.top, derecha, b.bottom});
     if (s->enBarra) s->enBarra += E(s, 12);
     pintarCajaComandos(s, dc, izquierda, derecha - s->enBarra, h);
@@ -830,12 +834,22 @@ void pintarBarraTitulo(Estado* s, HDC dc, RECT b) {
     accesible::describir(accesible::BOTON, modo);
     zona(s, m, A_MODO);
     anadirPista(s, m, modo + L" (Ctrl+T)");
+    if (!s->prog->hayMovil()) return;
+    OffsetRect(&m, -E(s, 40), 0);
+    const bool puesto = movil::encendido();
+    if (encima(s, A_MOVIL)) redondeado(dc, m, E(s, 8), mezcla(fondo, tinta, 0.12));
+    icono(s, dc, "smartphone", (m.left + m.right) / 2, (m.top + m.bottom) / 2, E(s, 17), puesto ? mezcla(tm.acento, tinta, 0.2) : mezcla(tinta, fondo, 0.15));
+    if (puesto) circulo(dc, m.right - E(s, 9), m.top + E(s, 9), E(s, 3), tm.acento);
+    const std::wstring que = puesto ? L"El móvil puede entrar: ver el código o apagarlo" : L"Usar en el móvil";
+    accesible::describir(accesible::BOTON, que);
+    zona(s, m, A_MOVIL);
+    anadirPista(s, m, que);
 }
 
 void pintarAviso(Estado* s, HDC dc, RECT b) {
     if (s->aviso.empty() || GetTickCount64() > s->avisoHasta) return;
     const gui::Tema& tm = gui::tema();
-    const int limite = b.right - 3 * E(s, 46) - E(s, 60) - s->enBarra;
+    const int limite = b.right - huecoBarra(s) - s->enBarra;
     int x = b.left + anchoLado(s) + E(s, 22);
     if (limite - x > E(s, 320 + 14 + 300)) x += E(s, 320 + 14);  // al lado del buscador; si no cabe, encima
     const int bw = s->avisoDeshacer ? anchoTexto(dc, s->f.negrita, L"Deshacer") + E(s, 28) : 0;
@@ -1346,6 +1360,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
+            movil::apagar();
             if (s->fondo) DeleteObject(s->fondo);
             if (s->marco) DeleteObject(s->marco);
             for (Campo& c : s->campos)

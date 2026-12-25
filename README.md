@@ -14,6 +14,18 @@ Baja `Optimizalis.exe` de [Releases](https://github.com/Solrak06/optimizalis/rel
 
 El programa no está firmado, así que la primera vez Windows puede avisar: **Más información → Ejecutar de todas formas**.
 
+## En el móvil
+
+El icono del teléfono, arriba en la ventana (o Ctrl+F, «Usar en el móvil»), enseña un código QR. Se escanea con la cámara y se
+abre una versión sencilla en el navegador, sin instalar nada.
+
+Trae el estado del disco y del equipo, y lanza un análisis. Desde el móvil no se borra nada, a propósito.
+
+- Hace falta que el móvil esté en **la misma wifi** y que el programa siga abierto. La primera vez Windows pregunta si deja pasar
+  la conexión: hay que permitirla en redes privadas. En la wifi de una universidad o un bar no suele funcionar, y es mejor no usarlo.
+- El QR lleva una clave nueva cada vez y se apaga al cerrar el programa o tras una hora sin uso. No pasa por internet, pero dentro
+  de tu wifi va sin cifrar: úsalo en casa.
+
 ## Empezar
 
 1. Pulsa **Analizar** (F5). Lee los discos una vez y de ahí sale todo lo demás. No borra nada.

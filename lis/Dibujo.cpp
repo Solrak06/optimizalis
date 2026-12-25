@@ -1,5 +1,6 @@
 // Dibujo.cpp - Piezas de dibujo, componentes, teclado y buscador. Vienen del kit de Universalis.
 #include "Lis.hpp"
+#include "Movil.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -554,6 +555,13 @@ int puntuar(const Comando& c, const std::wstring& consulta) {
 std::vector<Comando> filtrados(Estado* s) {
     if (!s->comandosLista.empty() && s->comandosListaDe == s->comandosTexto) return s->comandosLista;
     std::vector<Comando> v = s->prog->comandos();
+    if (s->prog->hayMovil()) {
+        Comando c;
+        c.titulo = L"Usar en el móvil", c.detalle = L"Un código QR para abrirlo en el teléfono", c.grupo = L"Programa", c.icono = "smartphone", c.color = gui::tema().acento;
+        c.hacer = [](Estado* e) { movil::abrir(e); };
+        c.soloBuscando = true;
+        v.push_back(c);
+    }
     std::vector<Comando> r;
     for (Comando& c : v) {
         c.puntos = puntuar(c, s->comandosTexto);

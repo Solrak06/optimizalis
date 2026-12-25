@@ -140,6 +140,8 @@ struct App : lis::Programa {
     bool tecla(WPARAM t) override;
     bool campoTecla(int id, WPARAM t) override;
     void campoCambia(int id) override;
+    bool hayMovil() const override { return true; }
+    bool enMovil(lis::EnMovil& e) override;  // Telefono.cpp
     bool marca(HDC dc, RECT r) override;
     const wchar_t* letraPropia() const override { return L"Optimizalis Panel"; }
     const wchar_t* letraTitulos() const override { return L"Optimizalis Panel"; }
