@@ -30,6 +30,7 @@ struct Ventana {
     bool focoNuevo = false;
     Elemento dicho;      // como estaba lo enfocado la ultima vez que se aviso
     HWND viva = NULL;    // etiqueta invisible por la que se dicen los avisos
+    std::map<LONG, Elemento> leidos;  // que era cada numero cuando el lector de pantalla pregunto su nombre
 };
 
 struct Trozo {
@@ -136,7 +137,9 @@ public:
             return cadena(t, out);
         }
         const Elemento* e = elemento(h_, hijo);
-        return e ? cadena(e->nombre, out) : E_INVALIDARG;
+        if (!e) return E_INVALIDARG;
+        g_ventanas[h_].leidos[hijo.lVal] = *e;
+        return cadena(e->nombre, out);
     }
     STDMETHODIMP get_accValue(VARIANT hijo, BSTR* out) override {
         const Elemento* e = elemento(h_, hijo);
@@ -285,7 +288,7 @@ public:
         return S_OK;
     }
     STDMETHODIMP accDoDefaultAction(VARIANT hijo) override {
-        const Elemento* e = elemento(h_, hijo);
+        const Elemento* e = loLeido(hijo);
         if (!e || e->rol == TEXTO) return DISP_E_MEMBERNOTFOUND;
         PostMessageW(h_, WM_PULSAR, (WPARAM)e->accion, (LPARAM)e->dato);
         return S_OK;
@@ -297,6 +300,19 @@ private:
     HWND h_;
     LONG n_ = 1;
 
+    // Los numeros cambian al repintar. Si el de ahora no es el que se leyo, se busca aquel por su nombre: mejor no pulsar
+    // nada que pulsar otra cosa.
+    const Elemento* loLeido(const VARIANT& hijo) const {
+        const Elemento* e = elemento(h_, hijo);
+        auto w = g_ventanas.find(h_);
+        if (w == g_ventanas.end() || hijo.vt != VT_I4) return e;
+        const auto q = w->second.leidos.find(hijo.lVal);
+        if (q == w->second.leidos.end() || (e && e->nombre == q->second.nombre && e->accion == q->second.accion)) return e;
+        const Elemento* otro = NULL;
+        for (const Elemento& x : w->second.v)
+            if (x.rol != TEXTO && x.accion == q->second.accion && x.nombre == q->second.nombre && (!otro || x.dato == q->second.dato)) otro = &x;
+        return otro;
+    }
     static bool propio(const VARIANT& v) { return v.vt == VT_I4 && v.lVal == CHILDID_SELF; }
     long total() const {
         auto it = g_ventanas.find(h_);

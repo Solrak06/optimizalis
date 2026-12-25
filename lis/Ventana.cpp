@@ -15,6 +15,12 @@ bool hayCapaEncima(Estado* s);
 void moverFocoZonas(Estado* s, int paso, const std::function<void(int)>& mover);
 bool zonaEnfocada(Estado* s, Zona& z);
 void pintarFoco(Estado* s, HDC dc);
+// Ficha.cpp
+void pintarFicha(Estado* s, HDC dc, RECT cliente);
+void fichaAccion(Estado* s, int accion, int dato);
+bool fichaTecla(Estado* s, WPARAM t, bool enCampo);
+void fichaRueda(Estado* s, int delta);
+void fichaCancelar(Estado* s);
 void iconoVentana(Estado* s, HDC dc, RECT r, int accion, COLORREF c);
 void prepararFondo(Estado* s, HDC dc, int w, int h);
 void trozoDeFondo(Estado* s, HDC dc, const RECT& r);
@@ -216,10 +222,12 @@ int cabecera(Estado* s, HDC dc, Area a, const std::wstring& titulo, const std::w
     const gui::Tema& tm = gui::tema();
     const int w = a.w - derecha;
     const int ht = altoDe(dc, s->f.titulo, E(s, 38)), hs = altoDe(dc, s->f.texto, E(s, 24));
-    texto(dc, s->f.titulo, tm.texto, titulo, rect(a.x, a.y, w, ht), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    // Un nombre largo en una ventana estrecha, con letra algo menor antes que cortado
+    texto(dc, anchoTexto(dc, s->f.titulo, titulo) > w ? s->f.subtitulo : s->f.titulo, tm.texto, titulo, rect(a.x, a.y, w, ht), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (sub.empty()) return ht + E(s, 18);
-    texto(dc, s->f.texto, tm.textoSuave, sub, rect(a.x, a.y + ht, w, hs), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    return ht + hs + E(s, 18);
+    // Si no cabe al lado de los botones, pasa por debajo de ellos y usa todo el ancho
+    const int baja = anchoTexto(dc, s->f.texto, sub) > w ? E(s, 6) : 0;
+    return ht + baja + parrafo(s, dc, s->f.texto, tm.textoSuave, sub, a.x, a.y + ht + baja, baja ? a.w : w, baja ? 2 : 1) + std::max(0, hs - altoDeLetra(dc, s->f.texto)) + E(s, 18);
 }
 
 void tituloTarjeta(Estado* s, HDC dc, RECT r, const std::wstring& t, const std::wstring& dato) {
@@ -252,6 +260,189 @@ int vacio(Estado* s, HDC dc, int x, int y, int w, const std::wstring& titulo, co
     if (!hacer.empty()) {
         boton(s, dc, rect(x, y + E(s, 20), anchoBoton(s, dc, hacer), E(s, 40)), hacer, accion, 0, PRIMARIO);
         y += E(s, 60);
+    }
+    return y;
+}
+
+// ------------------------------------------------------------ listas planas
+
+void raya(Estado*, HDC dc, int x, int y, int w) { rellenar(dc, rect(x, y, w, 1), gui::tema().borde); }
+
+int altoDeLetra(HDC dc, HFONT f) {
+    TEXTMETRICW m;
+    const HGDIOBJ viejo = SelectObject(dc, f);
+    GetTextMetricsW(dc, &m);
+    SelectObject(dc, viejo);
+    return m.tmHeight;
+}
+
+int parrafo(Estado* s, HDC dc, HFONT f, COLORREF c, const std::wstring& t, int x, int y, int w, int lineas) {
+    if (t.empty() || w < E(s, 8)) return 0;
+    const int h = std::min(altoTexto(dc, f, t, w), lineas * altoDeLetra(dc, f));
+    texto(dc, f, c, t, rect(x, y, w, h), DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+    return h;
+}
+
+int cabeza(Estado* s, HDC dc, int x, int y, int w, const std::wstring& t, const std::wstring& ir, int accion, int dato) {
+    const gui::Tema& tm = gui::tema();
+    const int h = altoDeLetra(dc, s->f.subtitulo), wi = ir.empty() ? 0 : anchoTexto(dc, s->f.negrita, ir) + E(s, 16);
+    texto(dc, s->f.subtitulo, tm.texto, t, rect(x, y, w - wi, h), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (wi) enlace(s, dc, x + w, y + (h - E(s, 28)) / 2, ir, accion, dato);
+    rellenar(dc, rect(x, y + h + E(s, 8), w, 1), mezcla(tm.fondo, tm.texto, 0.55));
+    return y + h + E(s, 9);
+}
+
+void realce(Estado* s, HDC dc, const RECT& r, int accion, int dato) {
+    const gui::Tema& tm = gui::tema();
+    if (encima(s, accion, dato)) redondeado(dc, r, E(s, 8), mezcla(tm.fondo, tm.texto, tm.oscuro ? 0.06 : 0.045));
+}
+
+int chips(Estado* s, HDC dc, int x, int y, int w, const std::vector<Chip>& v) {
+    int xx = x;
+    for (const Chip& q : v) {
+        const int wq = anchoChip(s, dc, q.t);
+        if (xx + wq > x + w && xx > x) {
+            xx = x;
+            y += E(s, 42);
+        }
+        chip(s, dc, xx, y, q.t, q.elegido, q.accion, q.dato);
+        xx += wq + E(s, 8);
+    }
+    return y + (v.empty() ? 0 : E(s, 34));
+}
+
+Area indice(Estado* s, HDC dc, Area a, int y, const std::vector<EnIndice>& v, int elegido, int accion) {
+    const gui::Tema& tm = gui::tema();
+    if (a.w < E(s, 780)) {
+        std::vector<Chip> p;
+        for (const EnIndice& q : v) p.push_back({q.nombre, q.dato == elegido, accion, q.dato});
+        return {a.x, chips(s, dc, a.x, y, a.w, p) + E(s, 24), a.w};
+    }
+    const int w = E(s, 226), alto = E(s, 38);
+    int yy = y;
+    for (const EnIndice& q : v) {
+        const RECT r = rect(a.x - E(s, 10), yy, w, alto - E(s, 2));
+        const bool el = q.dato == elegido, h = encima(s, accion, q.dato);
+        if (el || h) redondeado(dc, r, E(s, 8), mezcla(tm.fondo, tm.texto, el ? (tm.oscuro ? 0.12 : 0.07) : 0.04));
+        icono(s, dc, q.icono, r.left + E(s, 20), (r.top + r.bottom) / 2, E(s, 18), el ? tm.acento : tm.textoSuave);
+        texto(dc, el ? s->f.negrita : s->f.texto, el || h ? tm.texto : mezcla(tm.texto, tm.textoSuave, 0.35), q.nombre, {r.left + E(s, 40), r.top, r.right - E(s, 6), r.bottom}, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        accesible::describir(accesible::OPCION, q.nombre, el);
+        zona(s, r, accion, q.dato);
+        yy += alto;
+    }
+    return {a.x + w + E(s, 28), y, a.w - w - E(s, 28)};
+}
+
+void Filas::rotulo(const std::wstring& t) {
+    const gui::Tema& tm = gui::tema();
+    const int h = std::max(E(s, 36), altoDeLetra(dc, s->f.titulo));
+    texto(dc, s->f.titulo, tm.texto, t, rect(a.x, y - E(s, 4), a.w, h), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    y += h + E(s, 6);
+    rellenar(dc, rect(a.x, y, a.w, 1), mezcla(tm.fondo, tm.texto, 0.55));
+    y += E(s, 16);
+    primera = true;
+}
+
+RECT Filas::fila(const std::wstring& t, const std::wstring& ayuda, int control) {
+    const gui::Tema& tm = gui::tema();
+    if (!primera) {
+        raya(s, dc, a.x, y, a.w);
+        y += E(s, 14);
+    }
+    primera = false;
+    const bool cabe = a.w - control >= E(s, 260);
+    const int wt = cabe ? a.w - control - (control ? E(s, 24) : 0) : a.w;
+    int h = parrafo(s, dc, s->f.negrita, tm.texto, t, a.x, y, wt, 2);
+    h += parrafo(s, dc, s->f.peque, tm.textoSuave, ayuda, a.x, y + h + E(s, 1), wt, 5) + E(s, 1);
+    const RECT r = cabe ? rect(a.x + a.w - control, y, control, std::max(h, E(s, 38))) : rect(a.x, y + h + E(s, 8), control, E(s, 38));
+    y = std::max(y + h, control ? (int)r.bottom : 0) + E(s, 14);
+    return r;
+}
+
+void Filas::opciones(const std::wstring& t, const std::wstring& ayuda, const std::vector<std::pair<std::wstring, int> >& v, int elegido, int accion) {
+    int total = -E(s, 8);
+    std::vector<Chip> p;
+    for (const auto& q : v) {
+        total += anchoChip(s, dc, q.first) + E(s, 8);
+        p.push_back({q.first, q.second == elegido, accion, q.second});
+    }
+    if (total > a.w - E(s, 260)) {
+        fila(t, ayuda, 0);
+        y = chips(s, dc, a.x, y - E(s, 4), a.w, p) + E(s, 16);
+        return;
+    }
+    const RECT r = fila(t, ayuda, total);
+    chips(s, dc, r.left, (r.top + r.bottom - E(s, 34)) / 2, total + E(s, 8), p);
+}
+
+void Filas::llave(const std::wstring& t, const std::wstring& ayuda, bool puesto, int accion, int dato) {
+    const RECT r = fila(t, ayuda, E(s, 56));
+    interruptor(s, dc, r.right - E(s, 44), (r.top + r.bottom) / 2 - E(s, 17), puesto, L"", accion, dato, t);
+}
+
+void Filas::botones(const std::wstring& t, const std::wstring& ayuda, const std::wstring& uno, int accion, const std::wstring& otro, int accion2) {
+    const int w1 = anchoBoton(s, dc, uno), w2 = otro.empty() ? 0 : anchoBoton(s, dc, otro);
+    const RECT r = fila(t, ayuda, w1 + (w2 ? w2 + E(s, 8) : 0));
+    const int by = (r.top + r.bottom - E(s, 38)) / 2;
+    boton(s, dc, rect(r.right - w1, by, w1, E(s, 38)), uno, accion);
+    if (w2) boton(s, dc, rect(r.right - w1 - E(s, 8) - w2, by, w2, E(s, 38)), otro, accion2, 0, FANTASMA);
+}
+
+int ayuda(Estado* s, HDC dc, Area a, const std::vector<TemaAyuda>& temas, const std::vector<std::pair<std::wstring, std::wstring> >& atajos) {
+    const gui::Tema& tm = gui::tema();
+    const int w = std::min(a.w, E(s, 680));
+    int y = a.y;
+    for (const TemaAyuda& q : temas) {
+        y += parrafo(s, dc, s->f.negrita, tm.texto, q.titulo, a.x, y, w, 2) + E(s, 3);
+        y += parrafo(s, dc, s->f.texto, tm.textoSuave, q.texto, a.x, y, w, 8) + E(s, 18);
+    }
+    y = cabeza(s, dc, a.x, y + E(s, 8), w, L"Atajos") + E(s, 4);
+    int ancho = 0;
+    for (const auto& q : atajos) ancho = std::max(ancho, anchoTexto(dc, s->f.negrita, q.first));
+    ancho += E(s, 28);
+    const int alto = std::max(E(s, 32), altoDeLetra(dc, s->f.texto) + E(s, 10));
+    for (const auto& q : atajos) {
+        texto(dc, s->f.negrita, tm.texto, q.first, rect(a.x, y, ancho, alto), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        texto(dc, s->f.texto, tm.textoSuave, q.second, rect(a.x + ancho, y, w - ancho, alto), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += alto;
+    }
+    return y;
+}
+
+int galeriaTemas(Estado* s, HDC dc, Area a, int elegido, int accion, int propio) {
+    const gui::Tema& tm = gui::tema();
+    const int hueco = E(s, 14), col = std::max(2, std::min(6, (a.w + hueco) / (E(s, 124) + hueco))), ancho = (a.w - (col - 1) * hueco) / col, alto = ancho * 58 / 100;
+    int y = a.y;
+    for (int claro = 0; claro < 2; ++claro) {
+        y += parrafo(s, dc, s->f.subtitulo, tm.texto, claro ? L"Temas claros" : L"Temas oscuros", a.x, y, a.w, 1) + E(s, 12);
+        int puesto = 0;
+        for (int k = propio < 0 ? 0 : -2; k < numEstilos(); ++k) {  // los dos de la casa van delante
+            const int i = k < 0 ? propio + k + 2 : k;
+            const EstiloDeSerie& q = estiloDeSerie(i);
+            if (q.oscuro == (claro == 1) || (k >= 0 && propio >= 0 && (k == propio || k == propio + 1))) continue;
+            const gui::Tema t = gui::componerTema(q.oscuro, colorDe(q.acento), q.paleta, false);
+            const int x = a.x + puesto % col * (ancho + hueco), py = y + puesto / col * (alto + E(s, 38));
+            ++puesto;
+            const RECT r = rect(x, py, ancho, alto);
+            const bool el = elegido == i;
+            // La ventana en pequeno: el menu, un titulo, dos renglones y una barra
+            redondeado(dc, r, E(s, 12), t.fondo, mezcla(tm.fondo, tm.borde, 0.9));
+            const RECT menu = rect(x + ancho * 9 / 100, py + alto * 16 / 100, ancho * 20 / 100, alto * 68 / 100);
+            redondeado(dc, menu, std::max(E(s, 2), E(s, 6) * q.esquinas / 100), t.panelAlt);
+            circulo(dc, menu.left + E(s, 8), menu.top + E(s, 9), std::max(2, E(s, 3)), t.acento);
+            const int px = menu.right + E(s, 10), pw = r.right - ancho * 10 / 100 - px;
+            redondeado(dc, rect(px, menu.top + E(s, 2), pw * 60 / 100, E(s, 6)), E(s, 2), t.texto);
+            redondeado(dc, rect(px, menu.top + E(s, 15), pw, E(s, 4)), E(s, 2), mezcla(t.fondo, t.textoSuave, 0.7));
+            redondeado(dc, rect(px, menu.top + E(s, 23), pw * 80 / 100, E(s, 4)), E(s, 2), mezcla(t.fondo, t.textoSuave, 0.7));
+            redondeado(dc, rect(px, menu.bottom - E(s, 8), pw, E(s, 6)), E(s, 2), t.panelAlt);
+            redondeado(dc, rect(px, menu.bottom - E(s, 8), pw * 62 / 100, E(s, 6)), E(s, 2), t.acento);
+            if (el || encima(s, accion, i)) contorno(dc, r, E(s, 12), el ? tm.acento : tm.textoSuave, (float)E(s, el ? 3 : 2));
+            texto(dc, s->f.peque, el ? tm.texto : tm.textoSuave, q.nombre, rect(x + E(s, 2), py + alto + E(s, 4), ancho, E(s, 24)), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            accesible::describir(accesible::OPCION, std::wstring(q.nombre) + L", " + q.lema + (q.oscuro ? L", oscuro" : L", claro"), el);
+            zona(s, rect(x, py, ancho, alto + E(s, 30)), accion, i);
+            anadirPista(s, r, q.lema);
+        }
+        y += (puesto + col - 1) / col * (alto + E(s, 38)) + E(s, 14);
     }
     return y;
 }
@@ -294,8 +485,13 @@ LRESULT CALLBACK procCampo(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
     Campo* c = campoDe(s, (int)id);
     if (msg == WM_KEYDOWN) {
         if (wp == VK_TAB) {
-            moverFocoZonas(s, GetKeyState(VK_SHIFT) & 0x8000 ? -1 : 1, [s](int d) { desplazar(s, d); });
+            moverFocoZonas(s, GetKeyState(VK_SHIFT) & 0x8000 ? -1 : 1, [s](int d) { s->ficha ? fichaRueda(s, d) : desplazar(s, d); });
             return 0;
+        }
+        if (s->ficha) {
+            if ((wp == VK_RETURN && (!(c && c->multi) || ctrl)) || wp == VK_ESCAPE) return fichaTecla(s, wp, true), 0;
+            if (wp == 'A' && ctrl) return SendMessageW(h, EM_SETSEL, 0, -1), 0;
+            return DefSubclassProc(h, msg, wp, lp);
         }
         if (s->prog->campoTecla((int)id, wp)) return 0;
         if (wp == VK_ESCAPE) {
@@ -319,7 +515,7 @@ LRESULT CALLBACK procCampo(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
     if (msg == WM_KILLFOCUS) repintar(s);
     if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, procCampo, id);
     const LRESULT r = DefSubclassProc(h, msg, wp, lp);
-    if (msg == WM_KILLFOCUS) s->prog->campoSale((int)id);
+    if (msg == WM_KILLFOCUS && id < 9000) s->prog->campoSale((int)id);
     if (msg == WM_PAINT && c && GetWindowTextLengthW(h) == 0) {
         HDC dc = GetDC(h);
         RECT q;
@@ -335,7 +531,8 @@ void colocarCampos(Estado* s) {
     const bool tapados = s->comandos || !s->menu.empty();
     for (Campo& c : s->campos) {
         RECT marco = s->cuerpo, v;
-        if (hayCapaEncima(s) || s->prog->entera()) GetClientRect(s->ventana, &marco);
+        if (s->ficha) marco = s->fichaCuerpo;
+        else if (hayCapaEncima(s) || s->prog->entera()) GetClientRect(s->ventana, &marco);
         const bool ver = !tapados && !IsRectEmpty(&c.r) && IntersectRect(&v, &c.r, &marco);
         if (!ver) {
             if (IsWindowVisible(c.h)) {
@@ -380,6 +577,19 @@ void crearCampo(Estado* s, int id, bool multi, const std::wstring& ejemplo, cons
     s->campos.push_back(c);
 }
 
+Estado* estadoDe(HWND h) { return h && g_s && g_s->ventana == h ? g_s : NULL; }
+
+void quitarCampo(Estado* s, int id) {
+    for (std::size_t i = 0; i < s->campos.size(); ++i)
+        if (s->campos[i].id == id) {
+            const Campo c = s->campos[i];
+            s->campos.erase(s->campos.begin() + (std::ptrdiff_t)i);
+            DestroyWindow(c.h);
+            if (c.brocha) DeleteObject(c.brocha);
+            return;
+        }
+}
+
 void ponerCampo(Estado* s, HDC dc, int id, RECT r, COLORREF fondo, HFONT letra) {
     Campo* c = campoDe(s, id);
     if (!c) return;
@@ -397,7 +607,8 @@ void ponerCampo(Estado* s, HDC dc, int id, RECT r, COLORREF fondo, HFONT letra) 
     c->r = r;
     // Debajo va el mismo texto dibujado: se sigue viendo si un menu o el buscador esconden el campo
     accesible::Callado callado;
-    const std::wstring t = textoDe(s, id);
+    std::wstring t = textoDe(s, id);
+    if (const wchar_t tapa = (wchar_t)SendMessageW(c->h, EM_GETPASSWORDCHAR, 0, 0)) t.assign(t.size(), tapa);  // una clave no se ensena nunca
     texto(dc, letra, tintaDe(*c, t.empty()), t.empty() ? c->ejemplo : t, r,
           c->multi ? DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL : DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
     s->camposEn.push_back({s->zonas.size(), id});
@@ -502,6 +713,7 @@ void aparienciaCambiada(Estado* s) {
 }
 
 void ejecutar(Estado* s, int accion, int dato) {
+    if (s->ficha && accion != A_MINIMIZAR && accion != A_MAXIMIZAR && accion != A_CERRAR) return fichaAccion(s, accion, dato);
     if (s->prog->bloqueado() && accion != A_MINIMIZAR && accion != A_MAXIMIZAR && accion != A_CERRAR) {
         s->prog->ejecutar(accion, dato);
         return repintar(s);
@@ -583,6 +795,8 @@ void pintarLado(Estado* s, HDC dc, RECT lado) {
 }
 
 const ULONG_PTR ARCHIVOS = 0x4C495331;  // «LIS1»
+const ULONG_PTR RECADO = 0x4C495332;    // «LIS2»: una linea para apuntar
+const LRESULT HECHO = 7, CERRADO_CON_CLAVE = 8, AHORA_NO = 9;  // lo que contesta
 
 void pintarBarraTitulo(Estado* s, HDC dc, RECT b) {
     const gui::Tema& tm = gui::tema();
@@ -598,7 +812,10 @@ void pintarBarraTitulo(Estado* s, HDC dc, RECT b) {
         texto(dc, s->f.negrita, gui::tintaSobre(tm.acento), nombre.substr(0, 1), u, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     texto(dc, s->f.nombre, tinta, nombre, rect(x + E(s, 36), 0, E(s, 150), h), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    pintarCajaComandos(s, dc, b.left + anchoLado(s) + E(s, 22), b.right - 3 * E(s, 46) - E(s, 60), h);
+    const int izquierda = b.left + anchoLado(s) + E(s, 22), derecha = b.right - 3 * E(s, 46) - E(s, 60);
+    s->enBarra = s->prog->pintarEnBarra(dc, {izquierda, b.top, derecha, b.bottom});
+    if (s->enBarra) s->enBarra += E(s, 12);
+    pintarCajaComandos(s, dc, izquierda, derecha - s->enBarra, h);
     const int bw = E(s, 46), acciones[] = {A_CERRAR, A_MAXIMIZAR, A_MINIMIZAR};
     for (int i = 0; i < 3; ++i) {
         RECT r = rect(b.right - (i + 1) * bw, 0, bw, h);
@@ -618,7 +835,7 @@ void pintarBarraTitulo(Estado* s, HDC dc, RECT b) {
 void pintarAviso(Estado* s, HDC dc, RECT b) {
     if (s->aviso.empty() || GetTickCount64() > s->avisoHasta) return;
     const gui::Tema& tm = gui::tema();
-    const int limite = b.right - 3 * E(s, 46) - E(s, 60);
+    const int limite = b.right - 3 * E(s, 46) - E(s, 60) - s->enBarra;
     int x = b.left + anchoLado(s) + E(s, 22);
     if (limite - x > E(s, 320 + 14 + 300)) x += E(s, 320 + 14);  // al lado del buscador; si no cabe, encima
     const int bw = s->avisoDeshacer ? anchoTexto(dc, s->f.negrita, L"Deshacer") + E(s, 28) : 0;
@@ -639,9 +856,11 @@ void pintarAviso(Estado* s, HDC dc, RECT b) {
 void pintarMenu(Estado* s, HDC dc, RECT cliente) {
     if (s->menu.empty()) return;
     const gui::Tema& tm = gui::tema();
-    const int fila = E(s, 36), h = (int)s->menu.size() * fila + E(s, 12);
-    int w = E(s, 160);
-    for (const OpcionMenu& o : s->menu) w = std::max(w, anchoTexto(dc, s->f.texto, o.t) + E(s, 40));
+    // Los largos van en varias columnas: nunca se salen de la ventana
+    const int fila = E(s, 36), n = (int)s->menu.size(), caben = std::max(4, ((int)cliente.bottom - altoBarra(s) - E(s, 40)) / fila), columnas = (n + caben - 1) / caben, filas = (n + columnas - 1) / columnas, h = filas * fila + E(s, 12);
+    int w1 = E(s, 148);
+    for (const OpcionMenu& o : s->menu) w1 = std::max(w1, anchoTexto(dc, s->f.texto, o.t) + E(s, 28));
+    const int w = w1 * columnas + E(s, 12);
     const int x = std::max(E(s, 8), std::min((int)s->menuEn.x, (int)cliente.right - w - E(s, 8)));
     const int y = std::max(altoBarra(s), std::min((int)s->menuEn.y, (int)cliente.bottom - h - E(s, 8)));
     s->zonas.clear();  // mientras esta abierto, lo demas solo lo cierra
@@ -662,7 +881,7 @@ void pintarMenu(Estado* s, HDC dc, RECT cliente) {
     redondeado(dc, r, E(s, 12), mezcla(tm.panel, tm.panelAlt, 0.5), mezcla(tm.borde, tm.textoSuave, 0.2));
     for (std::size_t i = 0; i < s->menu.size(); ++i) {
         const OpcionMenu& o = s->menu[i];
-        const RECT f = rect(x + E(s, 6), y + E(s, 6) + (int)i * fila, w - E(s, 12), fila);
+        const RECT f = rect(x + E(s, 6) + (int)i / filas * w1, y + E(s, 6) + (int)i % filas * fila, w1, fila);
         if (encima(s, o.accion, o.dato)) redondeado(dc, f, E(s, 8), o.peligro ? mezcla(tm.panel, tm.mal, 0.22) : mezcla(tm.panelAlt, tm.acento, 0.20));
         texto(dc, s->f.texto, o.peligro ? tm.mal : tm.texto, o.t, rect(f.left + E(s, 12), f.top, f.right - f.left - E(s, 16), fila), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         accesible::describir(accesible::MENU);
@@ -694,10 +913,26 @@ void pintar(Estado* s, HDC dc) {
     s->pistas.clear();
     s->camposEn.clear();
     for (Campo& c : s->campos) c.r = RECT();
+    auto meterCampos = [&]() {
+        for (std::size_t i = s->camposEn.size(); i > 0; --i) {
+            const std::pair<std::size_t, int>& q = s->camposEn[i - 1];
+            if (q.first > s->zonasTodas.size()) continue;
+            s->zonasTodas.insert(s->zonasTodas.begin() + (std::ptrdiff_t)q.first, Zona{campoDe(s, q.second)->r, A_CAMPO, q.second});
+            if (s->delContenido) ++s->delContenido;
+        }
+    };
     if (s->prog->pantallaEntera(dc, cliente)) {
         s->zonasTodas = s->zonas;
         s->delContenido = 0;
         s->cuerpo = s->barraCarril = s->barraPulgar = RECT();
+        if (s->ficha) {
+            for (const auto& q : s->camposEn) campoDe(s, q.second)->r = RECT();
+            s->camposEn.clear();
+            pintarFicha(s, dc, cliente);
+            s->zonasTodas = s->fichaTodas;
+            s->delContenido = s->fichaDentro;
+            meterCampos();
+        }
         pintarMenu(s, dc, cliente);
         pintarFoco(s, dc);
         pintarPista(s, dc, cliente);
@@ -747,25 +982,21 @@ void pintar(Estado* s, HDC dc) {
     pintarAviso(s, dc, barraT);
     s->zonasTodas.insert(s->zonasTodas.end(), s->zonas.begin() + (std::ptrdiff_t)contenido, s->zonas.end());
     s->delContenido = contenido;
-    auto meterCampos = [&]() {
-        for (std::size_t i = s->camposEn.size(); i > 0; --i) {
-            const std::pair<std::size_t, int>& q = s->camposEn[i - 1];
-            if (q.first > s->zonasTodas.size()) continue;
-            s->zonasTodas.insert(s->zonasTodas.begin() + (std::ptrdiff_t)q.first, Zona{campoDe(s, q.second)->r, A_CAMPO, q.second});
-            if (s->delContenido) ++s->delContenido;
-        }
-    };
     meterCampos();
-    const std::size_t antes = s->camposEn.size();
+    std::size_t antes = s->camposEn.size();
     s->prog->pintarCapa(dc, cliente);
+    if (s->ficha) {
+        antes = s->camposEn.size();
+        pintarFicha(s, dc, cliente);
+    }
     const bool capa = hayCapaEncima(s);
     if (capa)
         for (std::size_t i = 0; i < antes; ++i) campoDe(s, s->camposEn[i].second)->r = RECT();
     pintarMenu(s, dc, cliente);
     pintarComandos(s, dc, cliente);
     if (hayCapaEncima(s)) {
-        s->zonasTodas = s->zonas;
-        s->delContenido = 0;
+        s->zonasTodas = s->ficha ? s->fichaTodas : s->zonas;
+        s->delContenido = s->ficha ? s->fichaDentro : 0;
         if (capa && s->menu.empty() && !s->comandos) {
             s->camposEn.erase(s->camposEn.begin(), s->camposEn.begin() + (std::ptrdiff_t)antes);
             meterCampos();
@@ -788,7 +1019,7 @@ void tecla(Estado* s, WPARAM wp) {
     if (!s->menu.empty() && wp == VK_ESCAPE) return cerrarMenu(s);
     if (wp == VK_TAB || (!s->menu.empty() && (wp == VK_DOWN || wp == VK_UP))) {
         const bool atras = wp == VK_UP || (wp == VK_TAB && (GetKeyState(VK_SHIFT) & 0x8000));
-        moverFocoZonas(s, atras ? -1 : 1, [s](int d) { desplazar(s, d); });
+        moverFocoZonas(s, atras ? -1 : 1, [s](int d) { s->ficha ? fichaRueda(s, d) : desplazar(s, d); });
         return;
     }
     if (wp == VK_RETURN || (wp == VK_SPACE && s->foco)) {
@@ -799,6 +1030,7 @@ void tecla(Estado* s, WPARAM wp) {
             return;
         }
     }
+    if (s->ficha) return (void)fichaTecla(s, wp, false);
     if (s->prog->tecla(wp)) return repintar(s);
     if (ctrl && wp == 'V') {
         s->prog->pegar();
@@ -862,7 +1094,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             POINT q = pt;
             ScreenToClient(w, &q);
             if (!IsZoomed(w) && q.y < E(s, 5)) return HTTOP;
-            if (q.y < altoBarra(s) && s->menu.empty() && !zonaEn(s, q)) return HTCAPTION;
+            const Zona* z = zonaEn(s, q);
+            if (q.y < altoBarra(s) && s->menu.empty() && (!z || (s->ficha && z->accion == A_BLOQUEO))) return HTCAPTION;
             return HTCLIENT;
         }
         case WM_GETMINMAXINFO: {
@@ -895,7 +1128,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 repintar(s);
                 return 0;
             }
-            if (!s->comandos && s->menu.empty() && s->prog->raton(msg, pt)) return 0;
+            if (!s->comandos && !s->ficha && s->menu.empty() && s->prog->raton(msg, pt)) return 0;
             const Zona* z = zonaEn(s, pt);
             const int accion = z ? z->accion : (int)A_NADA, dato = z ? z->dato : -1, enBarra = PtInRect(&s->barraCarril, pt) ? 1 : 0;
             int pista = -1;
@@ -926,6 +1159,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT && (HWND)wp == w) {
+                POINT q;
+                GetCursorPos(&q);
+                ScreenToClient(w, &q);
+                if (s->menu.empty() && !s->comandos && !s->ficha && s->prog->raton(msg, q)) return TRUE;  // el programa pone el suyo
                 const int a = s->hoverAccion;
                 const bool mano = a != A_NADA && a != A_CERRAR && a != A_MINIMIZAR && a != A_MAXIMIZAR && a != A_CERRAR_MENU && a != A_BLOQUEO && a != A_CERRAR_COMANDOS;
                 SetCursor(LoadCursorW(NULL, mano ? IDC_HAND : IDC_ARROW));
@@ -936,7 +1173,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             s->raton = pt;
             SetFocus(w);
             quitarFoco(s);
-            if (s->menu.empty() && !s->comandos) {
+            if (s->menu.empty() && !s->comandos && !s->ficha) {
                 if (!hayCapaEncima(s) && (PtInRect(&s->barraPulgar, pt) || PtInRect(&s->barraCarril, pt))) {
                     s->barraArrastre = 1;
                     s->barraAgarre = PtInRect(&s->barraPulgar, pt) ? pt.y - s->barraPulgar.top : (s->barraPulgar.bottom - s->barraPulgar.top) / 2;
@@ -955,11 +1192,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 repintar(s);
                 return 0;
             }
-            if (s->menu.empty() && !s->comandos && s->prog->raton(msg, pt)) return 0;
+            if (s->menu.empty() && !s->comandos && !s->ficha && s->prog->raton(msg, pt)) return 0;
             if (const Zona* z = zonaEn(s, pt)) ejecutar(s, z->accion, z->dato);
             return 0;
         case WM_RBUTTONUP:
             s->raton = pt;
+            if (s->ficha) return 0;
             if (s->menu.empty() && !s->comandos) s->prog->raton(msg, pt);
             else if (!s->menu.empty()) cerrarMenu(s);
             return 0;
@@ -972,6 +1210,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (!s->menu.empty()) cerrarMenu(s);
             POINT q = pt;
             ScreenToClient(w, &q);
+            if (s->ficha) return fichaRueda(s, -GET_WHEEL_DELTA_WPARAM(wp) * E(s, 60) / WHEEL_DELTA), 0;
             if (hayCapaEncima(s)) {
                 s->raton = q;
                 s->prog->raton(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? WM_MOUSEWHEEL : WM_MOUSEHWHEEL, q);
@@ -982,9 +1221,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_KEYDOWN: tecla(s, wp); return 0;
-        case WM_CHAR: comandosCaracter(s, (wchar_t)wp); return 0;
+        case WM_CHAR:
+            if (!s->ficha) comandosCaracter(s, (wchar_t)wp);
+            return 0;
         case WM_SYSKEYDOWN:
-            if ((wp == VK_LEFT || wp == VK_RIGHT) && s->prog->tecla(wp == VK_LEFT ? VK_BROWSER_BACK : VK_BROWSER_FORWARD)) {
+            if (!s->ficha && (wp == VK_LEFT || wp == VK_RIGHT) && s->prog->tecla(wp == VK_LEFT ? VK_BROWSER_BACK : VK_BROWSER_FORWARD)) {
                 repintar(s);
                 return 0;
             }
@@ -1001,11 +1242,17 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             DragFinish(d);
             SetForegroundWindow(w);
-            s->prog->soltar(rutas);
+            if (!s->ficha) s->prog->soltar(rutas);
             return 0;
         }
         case WM_COPYDATA: {
             const COPYDATASTRUCT* c = (const COPYDATASTRUCT*)lp;
+            if (c && c->dwData == RECADO && c->lpData && c->cbData && c->cbData <= 4000 && c->cbData % sizeof(wchar_t) == 0) {
+                const std::wstring t((const wchar_t*)c->lpData, c->cbData / sizeof(wchar_t));
+                if (s->prog->bloqueado()) return CERRADO_CON_CLAVE;
+                if (s->ficha) return AHORA_NO;
+                return s->prog->recado(t) ? HECHO : FALSE;
+            }
             if (!c || c->dwData != ARCHIVOS || !c->lpData || c->cbData > 4000000 || c->cbData % sizeof(wchar_t)) return FALSE;
             std::vector<std::wstring> rutas(1);
             const wchar_t* t = (const wchar_t*)c->lpData;
@@ -1013,15 +1260,15 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 if (t[i]) rutas.back() += t[i];
                 else rutas.push_back(L"");
             rutas.erase(std::remove(rutas.begin(), rutas.end(), std::wstring()), rutas.end());
-            if (!rutas.empty()) s->prog->soltar(rutas);
+            if (!rutas.empty() && !s->ficha) s->prog->soltar(rutas);
             return TRUE;
         }
         case WM_COMMAND:
             if (lp) {
                 if (HIWORD(wp) == EN_CHANGE) {
                     if (Campo* c = campoDe(s, LOWORD(wp))) {
-                        s->prog->campoCambia(c->id);
-                        if (GetFocus() == c->h) {
+                        if (c->id < 9000) s->prog->campoCambia(c->id);
+                        if (GetFocus() == c->h && !s->ficha) {
                             UpdateWindow(w);
                             seguirCursor(s, c);
                         }
@@ -1030,7 +1277,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
-            if (HIWORD(wp) == 1) {  // atajos de teclado
+            if (HIWORD(wp) == 1 && !s->ficha) {  // atajos de teclado
                 const int id = LOWORD(wp);
                 HWND con = GetFocus();
                 if (s->comandos) {
@@ -1086,6 +1333,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case WM_CLOSE: {
+            if (s->ficha) {  // primero se cierra lo que hay encima, sin guardarlo
+                fichaCancelar(s);
+                PostMessageW(w, WM_CLOSE, 0, 0);
+                return 0;
+            }
             if (!s->prog->cerrar()) return 0;
             WINDOWPLACEMENT p;
             p.length = sizeof(p);
@@ -1199,6 +1451,14 @@ void pasarArchivos(HWND w, const std::vector<std::wstring>& rutas) {
     if (!t.empty()) SendMessageTimeoutW(w, WM_COPYDATA, 0, (LPARAM)&c, SMTO_ABORTIFHUNG, 5000, &r);
 }
 
+int pasarRecado(HWND w, const std::wstring& t) {
+    COPYDATASTRUCT c = {RECADO, (DWORD)(t.size() * sizeof(wchar_t)), (void*)t.data()};
+    DWORD_PTR r = 0;
+    if (t.empty()) return 3;
+    if (!SendMessageTimeoutW(w, WM_COPYDATA, 0, (LPARAM)&c, SMTO_ABORTIFHUNG, 5000, &r)) return 4;
+    return r == HECHO ? 0 : r == CERRADO_CON_CLAVE ? 2 : r == AHORA_NO ? 4 : 3;
+}
+
 HWND abrirVentana(Estado* s, Programa* p, const wchar_t* clase, int idIcono, const WINDOWPLACEMENT* donde, int mostrar) {
     g_s = s;
     s->prog = p;
@@ -1310,6 +1570,10 @@ const EstiloDeSerie ESTILOS[] = {
     {L"Sobremesa", L"Papel tibio, de día", false, 20, "#a8480f", L"", 100, 0, false, 4},
     {L"Petróleo", L"Un taller de noche", true, 21, "#5fe3c4", L"", 50, 0, false, 4},
     {L"Plano", L"Papel de plano y tinta verde", false, 21, "#0a6b66", L"", 50, 0, false, 4},
+    {L"Observatorio", L"Índigo de noche despejada", true, 22, "#a9acff", L"", 100, 0, false, 4},
+    {L"Mediodía", L"Papel azulado, de día", false, 22, "#4a4cd9", L"", 100, 0, false, 4},
+    {L"Caja", L"Tapete verde, de noche", true, 23, "#7fdc9a", L"", 50, 0, false, 4},
+    {L"Libro de cuentas", L"Papel de libro mayor", false, 23, "#1d7a45", L"", 50, 0, false, 4},
 };
 }  // namespace
 

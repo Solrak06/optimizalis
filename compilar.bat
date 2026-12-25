@@ -41,7 +41,7 @@ set "O=%LOCALAPPDATA:\=/%/LIS/Optimizalis/obj"
 if not "%O: =%"=="%O%" set "O=obj"
 if not exist "%O:/=\%" mkdir "%O:/=\%"
 
-mingw32-make "O=%O%"
+mingw32-make "O=%O%" -j%NUMBER_OF_PROCESSORS%
 if errorlevel 1 (
     echo.
     echo [ERROR] No se ha podido compilar. Si Optimizalis esta abierto, cierralo y repite.

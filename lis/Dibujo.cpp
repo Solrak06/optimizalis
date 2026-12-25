@@ -263,9 +263,10 @@ void moverFocoZonas(Estado* s, int paso, const std::function<void(int)>& desplaz
     s->focoAccion = z.accion;
     s->focoDato = z.dato;
     if (indice < s->delContenido) {
+        const RECT& c = s->ficha ? s->fichaCuerpo : s->cuerpo;
         const int margen = E(s, 24);
-        if (z.r.top < s->cuerpo.top + margen) desplazar((int)(z.r.top - s->cuerpo.top) - margen);
-        else if (z.r.bottom > s->cuerpo.bottom - margen) desplazar((int)(z.r.bottom - s->cuerpo.bottom) + margen);
+        if (z.r.top < c.top + margen) desplazar((int)(z.r.top - c.top) - margen);
+        else if (z.r.bottom > c.bottom - margen) desplazar((int)(z.r.bottom - c.bottom) + margen);
     }
     InvalidateRect(s->ventana, NULL, FALSE);
     if (z.accion == A_CAMPO) {

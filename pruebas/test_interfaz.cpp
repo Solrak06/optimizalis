@@ -17,10 +17,10 @@ static void volcar();
 
 static HWND g_v = NULL;
 
-struct Cosa { std::wstring nombre; int hijo; long estado; };
+struct Visto { std::wstring nombre; int hijo; long estado; };
 
-static std::vector<Cosa> cosas(IAccessible** a) {
-    std::vector<Cosa> v;
+static std::vector<Visto> cosas(IAccessible** a) {
+    std::vector<Visto> v;
     *a = NULL;
     if (FAILED(AccessibleObjectFromWindow(g_v, (DWORD)OBJID_CLIENT, __uuidof(IAccessible), (void**)a)) || !*a) return v;
     long n = 0;
@@ -40,13 +40,13 @@ static std::vector<Cosa> cosas(IAccessible** a) {
 static void volcar() {  // lo que hay en pantalla cuando algo falla
     IAccessible* a;
     int n = 0;
-    for (const Cosa& c : cosas(&a)) if (++n <= 45) std::printf("      %d %s\n", c.hijo, gui::aUtf8(c.nombre).substr(0, 90).c_str());
+    for (const Visto& c : cosas(&a)) if (++n <= 45) std::printf("      %d %s\n", c.hijo, gui::aUtf8(c.nombre).substr(0, 90).c_str());
     if (a) a->Release();
 }
-static Cosa buscar(const std::wstring& t, bool en = false) {
+static Visto buscar(const std::wstring& t, bool en = false) {
     IAccessible* a;
-    Cosa r = {L"", 0, 0};
-    for (const Cosa& c : cosas(&a)) if (!r.hijo && (en ? c.nombre.find(t) != std::wstring::npos : c.nombre.compare(0, t.size(), t) == 0)) r = c;
+    Visto r = {L"", 0, 0};
+    for (const Visto& c : cosas(&a)) if (!r.hijo && (en ? c.nombre.find(t) != std::wstring::npos : c.nombre.compare(0, t.size(), t) == 0)) r = c;
     if (a) a->Release();
     return r;
 }
@@ -55,7 +55,7 @@ static bool marcada(const std::wstring& t) { return (buscar(t).estado & STATE_SY
 static bool pulsar(const std::wstring& t, bool justo = false) {
     int i = 0;
     IAccessible* b;
-    for (const Cosa& c : cosas(&b)) if (!i && (justo ? c.nombre == t : c.nombre.compare(0, t.size(), t) == 0)) i = c.hijo;
+    for (const Visto& c : cosas(&b)) if (!i && (justo ? c.nombre == t : c.nombre.compare(0, t.size(), t) == 0)) i = c.hijo;
     if (b) b->Release();
     IAccessible* a = NULL;
     if (!i || FAILED(AccessibleObjectFromWindow(g_v, (DWORD)OBJID_CLIENT, __uuidof(IAccessible), (void**)&a)) || !a) return false;

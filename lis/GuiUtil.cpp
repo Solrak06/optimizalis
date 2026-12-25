@@ -14,6 +14,12 @@
 #include "Accesible.hpp"
 #include "Rutas.hpp"
 
+namespace lis {
+// Ficha.cpp: si la ventana es de las de lis, se pregunta dentro de ella
+bool fichaEn(HWND h, const std::wstring& titulo, std::vector<gui::Campo>& campos, const std::wstring& sub, bool& res);
+bool preguntaEn(HWND h, const std::wstring& t, const std::wstring& si, const std::wstring& no, bool peligro, bool& res);
+}  // namespace lis
+
 namespace gui {
 
 // ---------------------------------------------------------------- conversion
@@ -93,9 +99,11 @@ const Paleta PALETAS[] = {
     {L"Víspera", RGB(168, 78, 62), 0.10, 0.10},  // la ultima luz de la tarde (la de Vesperalis)
     {L"Papel tibio", RGB(214, 154, 88), 0.09, 0.09},
     {L"Petróleo", RGB(4, 104, 102), 0.30, 0.09},  // el taller de noche (la de Optimizalis)
+    {L"Cielo", RGB(58, 62, 196), 0.17, 0.034},  // el cielo de un observatorio (la de Universalis)
+    {L"Tapete", RGB(20, 112, 64), 0.17, 0.075},  // el verde de los libros de cuentas (la de Monetalis)
 };
 const int N_PALETAS = (int)(sizeof(PALETAS) / sizeof(PALETAS[0]));
-const int PALETA_CARBON = 7, PALETA_TINTA = 18;
+const int PALETA_CARBON = 7, PALETA_TINTA = 18, PALETA_TAPETE = 23;
 }  // namespace
 
 const Estilo& estilo() { return g_estilo; }
@@ -241,6 +249,12 @@ Tema componerTema(bool oscuro, COLORREF acento, int paleta, bool contraste) {
         t.borde = oscuro ? RGB(56, 56, 58) : RGB(220, 220, 217);
         t.texto = oscuro ? RGB(238, 237, 234) : RGB(22, 22, 22);
         t.textoSuave = oscuro ? RGB(163, 162, 159) : RGB(94, 94, 92);
+    } else if (paleta == PALETA_TAPETE && !oscuro) {  // papel de libro mayor: verde muy claro y calido, no gris
+        t.fondo = RGB(241, 246, 237);
+        t.panel = RGB(255, 255, 253);
+        t.panelAlt = RGB(228, 237, 223);
+        t.borde = RGB(205, 218, 199);
+        t.textoSuave = RGB(82, 97, 82);
     } else if (oscuro ? pal.oscuro > 0 : pal.claro > 0) {
         double k = oscuro ? pal.oscuro : pal.claro;
         t.fondo = mezclar(t.fondo, pal.tinte, k * (oscuro ? 0.8 : 1.4));
@@ -1386,6 +1400,8 @@ void centrarSobre(HWND padre, int ancho, int alto, int& x, int& y) {
 int mostrarCuadro(HWND padre, const std::wstring& titulo, const std::wstring& texto,
                   Icono icono, COLORREF colorIcono, bool dosBotones,
                   const std::wstring& textoSi, const std::wstring& textoNo) {
+    bool dentro = false;
+    if (lis::preguntaEn(padre, texto, textoSi, textoNo, dosBotones && textoSi == L"Borrar", dentro)) return dentro;
     registrarClaseCuadro();
 
     const int anchoCliente = escalar(480);
@@ -2264,6 +2280,8 @@ void pistaDelUltimo(std::vector<Campo>& campos, const std::wstring& pista, const
 
 bool formulario(HWND padre, const std::wstring& titulo, std::vector<Campo>& campos, const std::wstring& subtitulo,
                 Icono icono) {
+    bool dentro = false;
+    if (lis::fichaEn(padre, titulo, campos, subtitulo, dentro)) return dentro;
     registrarClaseFormulario();
 
     const int margen = 24;

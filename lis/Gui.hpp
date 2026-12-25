@@ -197,6 +197,10 @@ struct Campo {
     std::wstring ayuda;   // explicacion corta bajo la etiqueta
     bool opcional = false; // Numero y Fecha: se puede dejar vacio (valor "")
     std::vector<std::wstring> opciones;  // Lista: el valor es el texto de la opcion elegida
+    bool corto = false;    // Texto y Lista: comparte renglon con el siguiente, si tambien es corto
+    bool largo = false;    // Texto: varias lineas
+    bool secreto = false;  // Texto: no se ve lo que se escribe
+    std::wstring mal;      // lo que falla, en rojo debajo; se puede poner desde fuera y volver a abrir la ficha
 
     Campo() = default;
     Campo(std::wstring et, std::wstring val, Tipo t = Texto)

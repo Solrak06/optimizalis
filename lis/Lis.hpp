@@ -115,7 +115,9 @@ struct Programa {
     virtual bool raton(UINT, POINT) { return false; }
     virtual bool rueda(POINT, int) { return false; }                  // true: debajo hay algo que se mueve por su cuenta
     virtual void soltar(const std::vector<std::wstring>&) {}          // archivos arrastrados a la ventana, o con los que se abre el programa
+    virtual bool recado(const std::wstring&) { return false; }         // una linea que llega de Lis: «12,50 cena». false: no la quiere
     virtual bool marca(HDC, RECT) { return false; }                   // el dibujo del programa en la barra; si no, su inicial
+    virtual int pintarEnBarra(HDC, RECT) { return 0; }                // algo suyo en la barra, pegado a la derecha del hueco; devuelve su ancho
     virtual bool pegar() { return false; }                            // Ctrl+V fuera de un campo
     virtual void segundo() {}
     virtual bool mensaje(UINT, WPARAM, LPARAM) { return false; }
@@ -125,6 +127,7 @@ struct Programa {
     virtual void colocacion(const WINDOWPLACEMENT&) {}                // para recordarla
 };
 
+struct FichaViva;
 struct Estado {
     HWND ventana = NULL;
     Programa* prog = NULL;
@@ -137,6 +140,7 @@ struct Estado {
 
     int seccion = 0;
     int ladoExtra = 0;  // lo que se ensancha el menu para que quepan los nombres
+    int enBarra = 0;    // lo que ocupa lo suyo en la barra de titulo
     ULONGLONG entrada = 0;  // al cambiar de pantalla, las barras crecen un momento
     int scroll = 0, altoContenido = 0, altoVisible = 0;
     RECT cuerpo = RECT();
@@ -171,6 +175,11 @@ struct Estado {
     const wchar_t* comandosAtajo = L"Ctrl+F";
     const wchar_t* comandosEjemplo = L"Escribe qué buscas…";
     const wchar_t* comandosMas = L"";
+
+    FichaViva* ficha = NULL;          // un formulario o una pregunta encima de todo (Ficha.cpp)
+    std::vector<Zona> fichaTodas;
+    std::size_t fichaDentro = 0;
+    RECT fichaCuerpo = RECT();
 };
 
 // ================================================================ dibujo
@@ -214,6 +223,7 @@ int etiqueta(Estado* s, HDC dc, int x, int y, const std::wstring& t, COLORREF c)
 void interruptor(Estado* s, HDC dc, int x, int y, bool activo, const std::wstring& t, int accion, int dato = 0, const std::wstring& nombre = L"");
 // Pasa archivos a la ventana que ya esta abierta (llegan a soltar)
 void pasarArchivos(HWND w, const std::vector<std::wstring>& rutas);
+int pasarRecado(HWND w, const std::wstring& t);  // una linea para apuntar (llega a recado): 0, apuntada; 2, cerrado con clave; 3, no la entiende; 4, ahora no puede
 void casilla(Estado* s, HDC dc, RECT r, bool marcada, COLORREF c = CLR_INVALID);
 void barra(HDC dc, RECT r, double fraccion, COLORREF color);
 void tarjeta(Estado* s, HDC dc, const RECT& r);
@@ -224,6 +234,45 @@ void cifra(Estado* s, HDC dc, int x, int y, int w, const std::wstring& valor, co
 // Que pasa y que se puede hacer, en el sitio donde ira el contenido. Devuelve donde acaba.
 int vacio(Estado* s, HDC dc, int x, int y, int w, const std::wstring& titulo, const std::wstring& t, const std::wstring& hacer = L"", int accion = 0);
 void anadirPista(Estado* s, const RECT& r, const std::wstring& t);
+
+// ----- Listas planas: titulo, raya fina y filas, sin cajas. Las que devuelven un entero dicen donde acaban (y).
+void raya(Estado* s, HDC dc, int x, int y, int w);
+int altoDeLetra(HDC dc, HFONT f);
+int parrafo(Estado* s, HDC dc, HFONT f, COLORREF c, const std::wstring& t, int x, int y, int w, int lineas = 99);  // devuelve su alto
+// Titulo de seccion con su raya debajo y, a la derecha, a donde lleva.
+int cabeza(Estado* s, HDC dc, int x, int y, int w, const std::wstring& t, const std::wstring& ir = L"", int accion = 0, int dato = 0);
+void realce(Estado* s, HDC dc, const RECT& r, int accion, int dato = 0);  // el fondo de una fila al pasar por encima
+struct Chip {
+    std::wstring t;
+    bool elegido;
+    int accion, dato;
+};
+int chips(Estado* s, HDC dc, int x, int y, int w, const std::vector<Chip>& v);  // en las lineas que hagan falta
+struct EnIndice {
+    std::wstring nombre;
+    const char* icono;
+    int dato;
+};
+// Los apartados de una pantalla, a la izquierda (o arriba si es estrecha). Devuelve el sitio que queda.
+Area indice(Estado* s, HDC dc, Area a, int y, const std::vector<EnIndice>& v, int elegido, int accion);
+// Las filas de Ajustes: que es y una explicacion a la izquierda; el control a la derecha, o debajo si no cabe.
+struct Filas {
+    Estado* s;
+    HDC dc;
+    Area a;
+    int y;
+    bool primera = true;
+    Filas(Estado* s_, HDC dc_, Area a_) : s(s_), dc(dc_), a(a_), y(a_.y) {}
+    void rotulo(const std::wstring& t);
+    RECT fila(const std::wstring& t, const std::wstring& ayuda, int control);
+    void opciones(const std::wstring& t, const std::wstring& ayuda, const std::vector<std::pair<std::wstring, int> >& v, int elegido, int accion);
+    void llave(const std::wstring& t, const std::wstring& ayuda, bool puesto, int accion, int dato = 0);
+    void botones(const std::wstring& t, const std::wstring& ayuda, const std::wstring& uno, int accion, const std::wstring& otro = L"", int accion2 = 0);
+};
+// La ayuda de un programa: como se usa, por temas, y los atajos. Devuelve donde acaba.
+struct TemaAyuda { std::wstring titulo, texto; };
+int ayuda(Estado* s, HDC dc, Area a, const std::vector<TemaAyuda>& temas, const std::vector<std::pair<std::wstring, std::wstring> >& atajos);
+int galeriaTemas(Estado* s, HDC dc, Area a, int elegido, int accion, int propio = -1);  // todos los temas de serie, en pequeno
 double crecer(Estado* s);  // 0 -> 1 al entrar en una pantalla
 void animar(Estado* s);    // vuelve a empezar: algo ha cambiado y se ve crecer
 
@@ -245,6 +294,14 @@ void aparienciaCambiada(Estado* s);                // tras cambiar de tema: letr
 void avisar(Estado* s, const std::wstring& t, bool conDeshacer = false);
 void abrirMenu(Estado* s, const std::vector<OpcionMenu>& opciones);  // junto a lo pulsado
 void quitarFoco(Estado* s);
+
+// Un formulario dentro de la ventana; vuelve cuando se guarda (true) o se deja. gui::formulario llega aqui solo.
+bool ficha(Estado* s, const std::wstring& titulo, std::vector<gui::Campo>& campos, const std::wstring& sub = L"", const std::wstring& si = L"Guardar");
+// La misma, con otro boton a la izquierda («Borrar»): devuelve 1 si se guarda, 2 si se pulsa ese y 0 si se deja.
+int fichaCon(Estado* s, const std::wstring& titulo, std::vector<gui::Campo>& campos, const std::wstring& sub, const std::wstring& si, const std::wstring& otro);
+// La primera linea es la pregunta y lo demas, la explicacion. Sin `no`, es un aviso con un solo boton.
+bool pregunta(Estado* s, const std::wstring& t, const std::wstring& si, const std::wstring& no = L"Cancelar", bool peligro = false);
+bool enFicha(const Estado* s);
 void enfocar(Estado* s, int accion, int dato);
 void desplazar(Estado* s, int delta);
 void ejecutar(Estado* s, int accion, int dato);
